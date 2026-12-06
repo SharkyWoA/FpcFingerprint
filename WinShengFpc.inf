@@ -1,0 +1,79 @@
+; WinShengFpc.inf - Native ARM64 WDM WBDI Fingerprint Driver + WBF Engine Adapter
+; for Xiaomi Pad 6S Pro 12.4 (sheng, SM8550, FPC1553)
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Biometric
+ClassGuid   = {53D29EF7-377C-4D14-864B-EB3A85769359}
+Provider    = %ManufacturerName%
+DriverVer   = 12/06/2026,1.0.30.0
+CatalogFile = WinShengFpc.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DriverCopy   = 12
+EngineCopy   = 11,WinBioPlugins
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+WinShengFpc.sys = 1
+WinShengFpcEngine.dll = 1
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64
+
+[Standard.NTARM64]
+%DeviceDesc% = WinShengFpc_Inst, ROOT\SHENG_FPC
+
+[WinShengFpc_Inst.NT]
+CopyFiles = DriverCopy, EngineCopy
+
+[DriverCopy]
+WinShengFpc.sys
+
+[EngineCopy]
+WinShengFpcEngine.dll
+
+[WinShengFpc_Inst.NT.HW]
+AddReg = Biometric_Device_AddReg, DriverPlugInAddReg, DatabaseAddReg
+
+[WinShengFpc_Inst.NT.Services]
+AddService = WinShengFpc, 0x00000002, WinShengFpc_Service
+
+[WinShengFpc_Service]
+DisplayName   = %DeviceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %12%\WinShengFpc.sys
+
+[Biometric_Device_AddReg]
+HKR,,"DeviceCharacteristics",0x10001,0x0100
+HKR,,"Security",,"D:P(A;;GA;;;BA)(A;;GA;;;SY)"
+HKR,,"Exclusive",0x10001,1
+
+[DriverPlugInAddReg]
+HKR,WinBio\Configurations,DefaultConfiguration,,"0"
+HKR,WinBio\Configurations\0,SensorMode,0x10001,1
+HKR,WinBio\Configurations\0,SystemSensor,0x10001,1
+HKR,WinBio\Configurations\0,SensorAdapterBinary,,"WinBioSensorAdapter.DLL"
+HKR,WinBio\Configurations\0,EngineAdapterBinary,,"WinShengFpcEngine.dll"
+HKR,WinBio\Configurations\0,StorageAdapterBinary,,"WinBioStorageAdapter.DLL"
+HKR,WinBio\Configurations\0,DatabaseId,,"A4F2C155-3585-4550-9850-5348454E4701"
+
+[DatabaseAddReg]
+HKLM,System\CurrentControlSet\Services\WbioSrvc\Databases\{A4F2C155-3585-4550-9850-5348454E4701},BiometricType,0x00010001,0x00000008
+HKLM,System\CurrentControlSet\Services\WbioSrvc\Databases\{A4F2C155-3585-4550-9850-5348454E4701},Attributes,0x00010001,0x00000001
+HKLM,System\CurrentControlSet\Services\WbioSrvc\Databases\{A4F2C155-3585-4550-9850-5348454E4701},Format,,"00000000-0000-0000-0000-000000000000"
+HKLM,System\CurrentControlSet\Services\WbioSrvc\Databases\{A4F2C155-3585-4550-9850-5348454E4701},InitialSize,0x00010001,0x00000020
+HKLM,System\CurrentControlSet\Services\WbioSrvc\Databases\{A4F2C155-3585-4550-9850-5348454E4701},AutoCreate,0x00010001,0x00000001
+HKLM,System\CurrentControlSet\Services\WbioSrvc\Databases\{A4F2C155-3585-4550-9850-5348454E4701},AutoName,0x00010001,0x00000001
+HKLM,System\CurrentControlSet\Services\WbioSrvc\Databases\{A4F2C155-3585-4550-9850-5348454E4701},FilePath,,""
+HKLM,System\CurrentControlSet\Services\WbioSrvc\Databases\{A4F2C155-3585-4550-9850-5348454E4701},ConnectionString,,""
+
+[Strings]
+ManufacturerName = "WinSheng"
+DiskName         = "WinSheng FPC1553 Fingerprint Driver Disk"
+DeviceDesc       = "Xiaomi Pad 6S Pro FPC1553 Fingerprint Sensor (WinSheng)"
