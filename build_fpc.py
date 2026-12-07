@@ -76,11 +76,12 @@ def main() -> int:
         "MmMapIoSpace", "MmUnmapIoSpace", "MmAllocateContiguousMemorySpecifyCache",
         "MmFreeContiguousMemorySpecifyCache", "MmGetPhysicalAddress",
         "ZwCreateFile", "ZwReadFile", "ZwWriteFile", "ZwDeviceIoControlFile", "ZwClose",
-        "ZwQueryInformationFile", "KeDelayExecutionThread", "KeQueryPerformanceCounter",
+        "ZwQueryInformationFile", "KeDelayExecutionThread", "KeStallExecutionProcessor", "KeQueryPerformanceCounter",
         "IoCreateDevice", "IoDeleteDevice", "IoAttachDeviceToDeviceStack", "IoDetachDevice",
         "IoForwardIrpSynchronously", "IofCallDriver", "IofCompleteRequest",
         "IoRegisterDeviceInterface", "IoSetDeviceInterfaceState",
         "PoCallDriver", "PoStartNextPowerIrp",
+        "PoRegisterPowerSettingCallback", "PoUnregisterPowerSettingCallback",
         "RtlInitUnicodeString", "RtlFreeUnicodeString",
         "ExAllocatePool2", "ExFreePoolWithTag",
     ]
@@ -225,7 +226,7 @@ def main() -> int:
         "    exit /b 0\r\n"
         ")\r\n"
         "cd /d \"%~dp0\"\r\n"
-        "echo === WinShengFpc v1.0.30.0 Clean Upgrade Installer ===\r\n"
+        "echo === WinShengFpc v1.0.31.0 Clean Upgrade Installer ===\r\n"
         "echo [1/6] Stopping WbioSrvc (force-kill if stuck) and removing old WinShengFpc devices/DriverStore...\r\n"
         "net stop WbioSrvc >nul 2>&1\r\n"
         "powershell -NoProfile -ExecutionPolicy Bypass -Command \""
@@ -251,7 +252,7 @@ def main() -> int:
         "    certutil -addstore -f ROOT winsheng_fpc_test.cer >nul\r\n"
         "    certutil -addstore -f TrustedPublisher winsheng_fpc_test.cer >nul\r\n"
         ")\r\n"
-        "echo [4/6] Installing WinShengFpc.inf v1.0.30.0 and creating ROOT\\SHENG_FPC...\r\n"
+        "echo [4/6] Installing WinShengFpc.inf v1.0.31.0 and creating ROOT\\SHENG_FPC...\r\n"
         "pnputil /add-driver \"%~dp0WinShengFpc.inf\" /install\r\n"
         "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0create_root_dev.ps1\"\r\n"
         "echo [5/6] Restarting WbioSrvc...\r\n"

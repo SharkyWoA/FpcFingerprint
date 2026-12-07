@@ -12,6 +12,7 @@
 
 /* Initialize QTEE session (SMCInvoke, SHMBridge, RPMB listener, fpcsheng TA, keymaster64). */
 BOOLEAN qtee_fpc_ensure_ready(volatile uint8_t *tlmm_va);
+void    qtee_fpc_notify_resume(void);
 void    qtee_fpc_shutdown(void);
 
 /* Sensor operations */
@@ -27,7 +28,8 @@ int32_t qtee_fpc_bio_init(void);
 int32_t qtee_fpc_begin_enroll(void);
 int32_t qtee_fpc_enroll_sample(uint32_t *remaining_out);
 int32_t qtee_fpc_end_enroll_and_export(uint32_t *finger_id_out, uint8_t **db_blob_out, uint32_t *db_size_out);
-int32_t qtee_fpc_identify_loaded(const uint8_t *fallback_db, uint32_t fallback_sz,
+int32_t qtee_fpc_identify_loaded(volatile uint8_t *tlmm_va,
+                                 const uint8_t *fallback_db, uint32_t fallback_sz,
                                  const uint32_t *valid_fids, uint32_t valid_cnt,
                                  uint32_t *matched_finger_id);
 

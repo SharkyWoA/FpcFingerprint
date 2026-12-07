@@ -18,6 +18,12 @@
 #define FPC_LOG_PATH L"\\??\\C:\\Users\\Public\\winsheng_fpc.log"
 #define FPC_DRV_POOL 0x44504657U /* 'WFPD' */
 
+/* GUID_LOW_POWER_EPOCH = {81cd32e0-7833-44f3-8737-7081f38d1f70} (Modern Standby S0ix) */
+static const uint8_t kGuidLowPowerEpoch[16] = {
+    0xE0, 0x32, 0xCD, 0x81, 0x33, 0x78, 0xF3, 0x44,
+    0x87, 0x37, 0x70, 0x81, 0xF3, 0x8D, 0x1F, 0x70
+};
+
 /* Additional ntoskrnl imports for WBDI device interface registration */
 DLLIMPORT BOOLEAN NTAPI IoForwardIrpSynchronously(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 DLLIMPORT NTSTATUS NTAPI IoRegisterDeviceInterface(
@@ -41,6 +47,10 @@ typedef struct _FPC_DEV_EXT {
     BOOLEAN          started;
     volatile uint8_t *tlmm_va;
     volatile LONG    cancel_flag;
+    volatile LONG    in_sleep;
+    volatile LONG    in_d3;
+    volatile LONG    in_s0ix;
+    PVOID            lpe_reg;
     uint32_t         nonce_seq;
     BFP_CAPTURE_TOKEN last_token;
     BOOLEAN          has_capture;
@@ -48,6 +58,22 @@ typedef struct _FPC_DEV_EXT {
     uint32_t         last_enroll_rem;
     int64_t          last_cap_tick;
 } FPC_DEV_EXT;
+
+static NTSTATUS fpc_lpe_callback(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+    (void)SettingGuid;
+    FPC_DEV_EXT *ext = (FPC_DEV_EXT *)Context;
+    if (!ext || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
+    ULONG entering = *(const ULONG *)Value;
+    if (entering) {
+        __atomic_store_n(&ext->in_s0ix, 1, __ATOMIC_RELEASE);
+        ws_log_write(FPC_LOG_PATH, "WinShengFpc: LPE enter_s0ix\r\n");
+    } else {
+        __atomic_store_n(&ext->in_s0ix, 0, __ATOMIC_RELEASE);
+        ws_log_write(FPC_LOG_PATH, "WinShengFpc: LPE exit_s0ix -> notify_resume\r\n");
+        qtee_fpc_notify_resume();
+    }
+    return STATUS_SUCCESS;
+}
 
 static void copy_ascii_to_utf16(uint16_t *dst, size_t max_chars, const char *src) {
     size_t i = 0;
@@ -269,13 +295,17 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         if (rc < 0) {
             st->WinBioHresult = WS_WINBIO_E_BAD_CAPTURE;
             st->RejectDetail = WINBIO_FP_POOR_QUALITY;
-        } else if (rem > 0 && (rc == 8 || rc == 9 || rem >= ext->last_enroll_rem)) {
-            /* Duplicate/low-coverage touch: tell Windows Hello not to advance progress bar */
-            st->WinBioHresult = WS_WINBIO_E_BAD_CAPTURE;
-            st->RejectDetail = (rc == 9) ? WINBIO_FP_MERGE_FAILURE : WINBIO_FP_TOO_FAST;
-        } else {
+        } else if (rc == 0 || rem == 0) {
+            ext->last_enroll_rem = 0;
+            st->WinBioHresult = WS_S_OK;
+        } else if (rem < ext->last_enroll_rem) {
+            /* TA accepted the sample and progressed (even if rc==8): always advance progress ring! */
             ext->last_enroll_rem = rem;
-            st->WinBioHresult = (rem > 0) ? WS_WINBIO_I_MORE_DATA : WS_S_OK;
+            st->WinBioHresult = WS_WINBIO_I_MORE_DATA;
+        } else {
+            /* Same spot / no new coverage added: guide user to shift finger angle slightly */
+            st->WinBioHresult = WS_WINBIO_E_BAD_CAPTURE;
+            st->RejectDetail = (rc == 8) ? WINBIO_FP_TOO_SKEWED : WINBIO_FP_POOR_QUALITY;
         }
         return complete_irp(irp, STATUS_SUCCESS, sizeof(*st));
     }
@@ -357,7 +387,7 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             off += cand.DatabaseBytes;
         }
         uint32_t matched_fid = 0;
-        if (qtee_fpc_identify_loaded(fb_blob, fb_sz, valid_fids, valid_cnt, &matched_fid) == 0 && matched_fid != 0) {
+        if (qtee_fpc_identify_loaded(ext->tlmm_va, fb_blob, fb_sz, valid_fids, valid_cnt, &matched_fid) == 0 && matched_fid != 0) {
             for (uint32_t idx = 0; idx < valid_cnt; ++idx) {
                 if (valid_fids[idx] == matched_fid) {
                     res.Matched = 1;
@@ -393,6 +423,9 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
             if (ext->iface_registered) {
                 (void)IoSetDeviceInterfaceState(&ext->iface_name, TRUE);
             }
+            if (!ext->lpe_reg) {
+                (void)PoRegisterPowerSettingCallback(dev, kGuidLowPowerEpoch, fpc_lpe_callback, ext, &ext->lpe_reg);
+            }
             ext->started = TRUE;
             ws_log_write(FPC_LOG_PATH, "WinShengFpc: IRP_MN_START_DEVICE OK (GUID_DEVINTERFACE_BIOMETRIC_READER enabled)\r\n");
             (void)qtee_fpc_ensure_ready(ext->tlmm_va);
@@ -402,6 +435,10 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
 
     if (minor == IRP_MN_REMOVE_DEVICE) {
         ext->cancel_flag = 1;
+        if (ext->lpe_reg) {
+            PoUnregisterPowerSettingCallback(ext->lpe_reg);
+            ext->lpe_reg = NULL;
+        }
         if (ext->iface_registered) {
             (void)IoSetDeviceInterfaceState(&ext->iface_name, FALSE);
             RtlFreeUnicodeString(&ext->iface_name);
@@ -425,6 +462,25 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
 
 static NTSTATUS dispatch_power(PDEVICE_OBJECT dev, PIRP irp) {
     FPC_DEV_EXT *ext = (FPC_DEV_EXT *)dev->DeviceExtension;
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
+    if (sp->MinorFunction == IRP_MN_SET_POWER) {
+        if (sp->Parameters.Power.Type == SystemPowerState) {
+            if (sp->Parameters.Power.State != 1U /* PowerSystemWorking */) {
+                __atomic_store_n(&ext->in_sleep, 1, __ATOMIC_RELEASE);
+                ws_log_write(FPC_LOG_PATH, "WinShengFpc: Power Sx enter\r\n");
+            } else if (__atomic_exchange_n(&ext->in_sleep, 0, __ATOMIC_SEQ_CST) != 0) {
+                ws_log_write(FPC_LOG_PATH, "WinShengFpc: Power S0 resume -> notify_resume\r\n");
+                qtee_fpc_notify_resume();
+            }
+        } else if (sp->Parameters.Power.Type == DevicePowerState) {
+            if (sp->Parameters.Power.State != PowerDeviceD0) {
+                __atomic_store_n(&ext->in_d3, 1, __ATOMIC_RELEASE);
+            } else if (__atomic_exchange_n(&ext->in_d3, 0, __ATOMIC_SEQ_CST) != 0) {
+                ws_log_write(FPC_LOG_PATH, "WinShengFpc: Power D0 resume -> notify_resume\r\n");
+                qtee_fpc_notify_resume();
+            }
+        }
+    }
     PoStartNextPowerIrp(irp);
     IoSkipCurrentIrpStackLocation(irp);
     return PoCallDriver(ext->lower_dev, irp);
@@ -459,7 +515,7 @@ static void driver_unload(PDRIVER_OBJECT drv) {
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path) {
     (void)reg_path;
-    ws_log_write(FPC_LOG_PATH, "=== WinShengFpc v1.0.30.0 DriverEntry (SM8550 FPC1553 WBDI) ===\r\n");
+    ws_log_write(FPC_LOG_PATH, "=== WinShengFpc v1.0.45.0 DriverEntry (SM8550 FPC1553 WBDI) ===\r\n");
     drv->DriverExtension->AddDevice = add_device;
     drv->DriverUnload = driver_unload;
     drv->MajorFunction[IRP_MJ_CREATE] = dispatch_create_close;
