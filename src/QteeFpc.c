@@ -149,6 +149,8 @@ typedef struct _STORAGE_RPMB_DESCRIPTOR_MIN {
 typedef struct _FPC_STATE {
     volatile LONG busy;
     volatile LONG resume_pending;
+    volatile LONG disp_off;
+    volatile LONG ldob9_refresh_pending;
     BOOLEAN       ready;
     BOOLEAN       shm_probed;
     BOOLEAN       shm_enabled;
@@ -1244,6 +1246,15 @@ void qtee_fpc_notify_resume(void) {
     __atomic_store_n(&g_fpc.resume_pending, 1, __ATOMIC_SEQ_CST);
 }
 
+void qtee_fpc_set_display_off(BOOLEAN disp_off) {
+    if (disp_off) {
+        __atomic_store_n(&g_fpc.disp_off, 1, __ATOMIC_SEQ_CST);
+    } else {
+        __atomic_store_n(&g_fpc.disp_off, 0, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&g_fpc.ldob9_refresh_pending, 1, __ATOMIC_SEQ_CST);
+    }
+}
+
 static void qtee_fpc_reset_session_locked(void) {
     if (g_fpc.in_buf.va && g_fpc.out_buf.va) {
         uint32_t objs[5] = { g_fpc.fpc_app, g_fpc.km_app, g_fpc.app_loader, g_fpc.reg_cbo, g_fpc.client_env };
@@ -1300,10 +1311,19 @@ int32_t qtee_fpc_sensor_deep_sleep(void) {
 
 static int wait_gpio_irq_high(volatile uint8_t *tlmm_va, volatile LONG *cancel_flag,
                               volatile const BOOLEAN *irp_cancel, uint32_t timeout_ms) {
+    /* Fast microsecond check (up to 2ms) avoids Windows 15.625ms timer quantization
+     * when the sensor asserts IRQ immediately after FINGER_LOST_SETUP / FINGER_DOWN_SETUP. */
+    for (unsigned fast = 0; fast < 10U; ++fast) {
+        if ((cancel_flag && *cancel_flag) || (irp_cancel && *irp_cancel)) return -7;
+        if (__atomic_load_n(&g_fpc.resume_pending, __ATOMIC_ACQUIRE) != 0) return FPC_RC_RESUMED;
+        if (tlmm_va && sm8550_gpio_read(tlmm_va, SHENG_GPIO_FPC_IRQ)) return 0;
+        KeStallExecutionProcessor(200U);
+    }
+
     LARGE_INTEGER freq = { .QuadPart = 0 };
     LARGE_INTEGER prev = KeQueryPerformanceCounter(&freq);
     int64_t jump_thresh = (freq.QuadPart > 0) ? (freq.QuadPart * 3LL) : 0LL; /* 3000 ms */
-    uint32_t elapsed = 0;
+    uint32_t elapsed = 2;
     while (elapsed < timeout_ms) {
         if ((cancel_flag && *cancel_flag) || (irp_cancel && *irp_cancel)) return -7;
         if (__atomic_load_n(&g_fpc.resume_pending, __ATOMIC_ACQUIRE) != 0) return FPC_RC_RESUMED;
@@ -1327,8 +1347,11 @@ static int wait_gpio_irq_high(volatile uint8_t *tlmm_va, volatile LONG *cancel_f
 static int wait_finger_lost_wet(volatile uint8_t *tlmm_va, volatile LONG *cancel_flag,
                                 volatile const BOOLEAN *irp_cancel, uint32_t timeout_ms,
                                 BOOLEAN strict_zero, BOOLEAN verbose) {
-    uint32_t max_zones = strict_zero ? 1U : 5U;
     for (unsigned iter = 0; iter < 32U; ++iter) {
+        /* Require a genuine lift (zones < 2) for the first 5 checks (~75ms) so a lifting/swapping
+         * finger does not trigger premature smeared captures at zones=3..4, then fall back to
+         * zones < 5 so wet residue never hangs. */
+        uint32_t max_zones = strict_zero ? 1U : ((iter < 5U) ? 2U : 5U);
         if ((cancel_flag && *cancel_flag) || (irp_cancel && *irp_cancel)) return -7;
         int rc = fpc_sensor_cmd(FPC_SENSOR_FINGER_LOST_SETUP, NULL);
         if (verbose && iter == 0) {
@@ -1352,7 +1375,10 @@ static int wait_finger_lost_wet(volatile uint8_t *tlmm_va, volatile LONG *cancel
                 if (verbose) fpc_log_kv("WinShengFpc: cap lost_qual rc=", qual, 0);
                 return qual;
             }
-            if (qual == 0) ws_sleep_ms(5);
+            if (qual == 0) {
+                if (q_tries < 10U) KeStallExecutionProcessor(200U);
+                else ws_sleep_ms(5);
+            }
         } while (qual == 0 && ++q_tries < 100U);
 
         uint32_t zones = 0;
@@ -1366,7 +1392,7 @@ static int wait_finger_lost_wet(volatile uint8_t *tlmm_va, volatile LONG *cancel
             if (strict_zero) ws_sleep_ms(25);
             return 0;
         }
-        ws_sleep_ms(20);
+        ws_sleep_ms(10);
     }
     return -110;
 }
@@ -1382,10 +1408,14 @@ int32_t qtee_fpc_capture_finger(volatile uint8_t *tlmm_va, volatile LONG *cancel
 
 restart_capture:
     if (__atomic_exchange_n(&g_fpc.resume_pending, 0, __ATOMIC_SEQ_CST) != 0) {
+        __atomic_store_n(&g_fpc.ldob9_refresh_pending, 0, __ATOMIC_SEQ_CST);
         if (!fpc_recover_after_resume_locked(tlmm_va)) {
             fpc_unlock();
             return -5;
         }
+    } else if (__atomic_exchange_n(&g_fpc.ldob9_refresh_pending, 0, __ATOMIC_SEQ_CST) != 0) {
+        (void)fpc_enable_ldob9();
+        KeStallExecutionProcessor(1000U);
     }
 
     /* Always run wait_finger_lost_wet first (matches xiaomi-sheng-fingerprint):
@@ -1455,6 +1485,14 @@ restart_capture:
         }
         if (rc == -110) continue; /* Idle timeout with no finger: keep waiting silently */
         if (rc != 0) break;
+
+        /* If waking directly from display-off Modern Standby or after DISP_ON, re-vote ldob9 NPM 3.3V
+         * BEFORE capturing image (no HW reset, no sensor_init while finger is on sensor). */
+        if (__atomic_load_n(&g_fpc.disp_off, __ATOMIC_ACQUIRE) != 0 ||
+            __atomic_exchange_n(&g_fpc.ldob9_refresh_pending, 0, __ATOMIC_SEQ_CST) != 0) {
+            (void)fpc_enable_ldob9();
+            KeStallExecutionProcessor(1000U);
+        }
 
         /* Capture image IMMEDIATELY after FINGER_DOWN_SETUP IRQ (0ms delay, matches Android HAL / libfprint) */
         fpc_pkt_init(g_fpc.small_buf.va, FPC_ROUTE_SENSOR, FPC_SENSOR_CAPTURE);
@@ -1756,47 +1794,30 @@ int32_t qtee_fpc_identify_loaded(volatile uint8_t *tlmm_va,
         (void)fpc_transfer_dma(&g_fpc.small_buf, FPC_SMALL_MEM_ID, FPC_SMALL_SHARED_SIZE);
     }
 
-    int rc = -5;
+    /* Single identify pass (matches libfprint run_one_identify()):
+     * returning immediately on misses avoids ~150-250ms recapture lag when swapping from a wrong finger. */
+    fpc_pkt_init(g_fpc.small_buf.va, FPC_ROUTE_BIOMETRIC, FPC_BIO_IDENTIFY);
+    uint32_t disable_update = 0U; /* Enable native FPC1553 adaptive template learning */
+    memcpy((uint8_t *)g_fpc.small_buf.va + FPC_FIELD_U32_OFFSET, &disable_update, 4U);
+    int rc = fpc_transfer_dma(&g_fpc.small_buf, FPC_SMALL_MEM_ID, FPC_SMALL_SHARED_SIZE);
     uint32_t last_is_finger = 0, last_util = 0;
-    for (unsigned pass = 0; pass < 2U; ++pass) {
-        fpc_pkt_init(g_fpc.small_buf.va, FPC_ROUTE_BIOMETRIC, FPC_BIO_IDENTIFY);
-        uint32_t disable_update = 0U; /* Enable native FPC1553 adaptive template learning */
-        memcpy((uint8_t *)g_fpc.small_buf.va + FPC_FIELD_U32_OFFSET, &disable_update, 4U);
-        rc = fpc_transfer_dma(&g_fpc.small_buf, FPC_SMALL_MEM_ID, FPC_SMALL_SHARED_SIZE);
+    if (rc == 0) {
         uint32_t rej = 0, cov = 0, qual = 0, score = 0;
-        if (rc == 0) {
-            memcpy(matched_finger_id, (uint8_t *)g_fpc.small_buf.va + FPC_FIELD_U32_OFFSET, 4U);
-            memcpy(&cov,            (uint8_t *)g_fpc.small_buf.va + 0x18U, 4U);
-            memcpy(&qual,           (uint8_t *)g_fpc.small_buf.va + 0x1CU, 4U);
-            memcpy(&last_is_finger, (uint8_t *)g_fpc.small_buf.va + 0x24U, 4U);
-            memcpy(&last_util,      (uint8_t *)g_fpc.small_buf.va + 0x28U, 4U);
-            memcpy(&rej,            (uint8_t *)g_fpc.small_buf.va + 0x2CU, 4U);
-            memcpy(&score,          (uint8_t *)g_fpc.small_buf.va + 0x34U, 4U);
-            fpc_log_kv("WinShengFpc: id fid=", *matched_finger_id,
-                       ((uint64_t)pass << 48) | ((uint64_t)(rej & 0xFFU) << 40) |
-                       ((uint64_t)(cov & 0xFFU) << 32) | ((uint64_t)(qual & 0xFFU) << 24) |
-                       (score & 0xFFFFFFU));
-            if (*matched_finger_id != 0) break;
-        } else {
-            fpc_log_kv("WinShengFpc: id_err rc=", rc, pass);
-            if (rc == -5) {
-                __atomic_store_n(&g_fpc.resume_pending, 1, __ATOMIC_SEQ_CST);
-            }
-            break;
+        memcpy(matched_finger_id, (uint8_t *)g_fpc.small_buf.va + FPC_FIELD_U32_OFFSET, 4U);
+        memcpy(&cov,            (uint8_t *)g_fpc.small_buf.va + 0x18U, 4U);
+        memcpy(&qual,           (uint8_t *)g_fpc.small_buf.va + 0x1CU, 4U);
+        memcpy(&last_is_finger, (uint8_t *)g_fpc.small_buf.va + 0x24U, 4U);
+        memcpy(&last_util,      (uint8_t *)g_fpc.small_buf.va + 0x28U, 4U);
+        memcpy(&rej,            (uint8_t *)g_fpc.small_buf.va + 0x2CU, 4U);
+        memcpy(&score,          (uint8_t *)g_fpc.small_buf.va + 0x34U, 4U);
+        fpc_log_kv("WinShengFpc: id fid=", *matched_finger_id,
+                   ((uint64_t)(rej & 0xFFU) << 40) | ((uint64_t)(cov & 0xFFU) << 32) |
+                   ((uint64_t)(qual & 0xFFU) << 24) | (score & 0xFFFFFFU));
+    } else {
+        fpc_log_kv("WinShengFpc: id_err rc=", rc, 0);
+        if (rc == -5) {
+            __atomic_store_n(&g_fpc.resume_pending, 1, __ATOMIC_SEQ_CST);
         }
-
-        if (pass == 0 && rej == 2U) {
-            ws_sleep_ms(15);
-            fpc_pkt_init(g_fpc.small_buf.va, FPC_ROUTE_SENSOR, FPC_SENSOR_CAPTURE);
-            LARGE_INTEGER perf = KeQueryPerformanceCounter(NULL);
-            uint64_t ts = (uint64_t)(perf.QuadPart / 19200ULL) % 86400000ULL;
-            memcpy((uint8_t *)g_fpc.small_buf.va + 8, &ts, 8U);
-            ((uint8_t *)g_fpc.small_buf.va)[FPC_FIELD_U32_OFFSET] = 0U;
-            int cap_rc = fpc_transfer_dma(&g_fpc.small_buf, FPC_SMALL_MEM_ID, FPC_SMALL_SHARED_SIZE);
-            (void)fpc_sensor_cmd(FPC_SENSOR_DEEP_SLEEP, NULL);
-            if (cap_rc == 0) continue;
-        }
-        break;
     }
 
     if (rc == 0) {
@@ -1808,8 +1829,9 @@ int32_t qtee_fpc_identify_loaded(volatile uint8_t *tlmm_va,
             (void)fpc_transfer_dma(&g_fpc.small_buf, FPC_SMALL_MEM_ID, GATEKEEPER_HAT_SIZE + FPC_FIELD_BYTES_OFFSET);
             g_fpc.id_miss_streak = 0;
         }
-        /* Match libfprint: call UPDATE_TEMPLATE when matched OR (util==1 || is_finger!=0),
-         * but ONLY flush the 1.16MB DB to disk after a successful unlock so misses stay instant! */
+        /* TA state machine requires UPDATE_TEMPLATE whenever matched OR (util==1 || is_finger!=0),
+         * otherwise the next FPC_BIO_IDENTIFY fails with rc=-249577372!
+         * Still only flush the 1.5MB DB to disk after a successful unlock so misses stay fast. */
         if (*matched_finger_id != 0 || last_util == 1U || last_is_finger != 0U) {
             if (fpc_small_cmd(FPC_ROUTE_BIOMETRIC, FPC_BIO_UPDATE_TEMPLATE) == 0 && *matched_finger_id != 0) {
                 uint32_t changed = 0;

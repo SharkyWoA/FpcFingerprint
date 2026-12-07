@@ -13,6 +13,7 @@
 /* Initialize QTEE session (SMCInvoke, SHMBridge, RPMB listener, fpcsheng TA, keymaster64). */
 BOOLEAN qtee_fpc_ensure_ready(volatile uint8_t *tlmm_va);
 void    qtee_fpc_notify_resume(void);
+void    qtee_fpc_set_display_off(BOOLEAN disp_off);
 void    qtee_fpc_shutdown(void);
 
 /* Sensor operations */

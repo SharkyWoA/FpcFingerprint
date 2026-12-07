@@ -24,6 +24,12 @@ static const uint8_t kGuidLowPowerEpoch[16] = {
     0x87, 0x37, 0x70, 0x81, 0xF3, 0x8D, 0x1F, 0x70
 };
 
+/* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} (0=off, 1=on, 2=dim) */
+static const uint8_t kGuidConsoleDisplayState[16] = {
+    0x56, 0x95, 0xE6, 0x6F, 0x4A, 0x70, 0xA0, 0x47,
+    0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47
+};
+
 /* Additional ntoskrnl imports for WBDI device interface registration */
 DLLIMPORT BOOLEAN NTAPI IoForwardIrpSynchronously(PDEVICE_OBJECT DeviceObject, PIRP Irp);
 DLLIMPORT NTSTATUS NTAPI IoRegisterDeviceInterface(
@@ -50,7 +56,9 @@ typedef struct _FPC_DEV_EXT {
     volatile LONG    in_sleep;
     volatile LONG    in_d3;
     volatile LONG    in_s0ix;
+    volatile LONG    disp_off;
     PVOID            lpe_reg;
+    PVOID            disp_reg;
     uint32_t         nonce_seq;
     BFP_CAPTURE_TOKEN last_token;
     BOOLEAN          has_capture;
@@ -71,6 +79,25 @@ static NTSTATUS fpc_lpe_callback(const void *SettingGuid, PVOID Value, ULONG Val
         __atomic_store_n(&ext->in_s0ix, 0, __ATOMIC_RELEASE);
         ws_log_write(FPC_LOG_PATH, "WinShengFpc: LPE exit_s0ix -> notify_resume\r\n");
         qtee_fpc_notify_resume();
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS fpc_disp_callback(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
+    (void)SettingGuid;
+    FPC_DEV_EXT *ext = (FPC_DEV_EXT *)Context;
+    if (!ext || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
+    ULONG state = *(const ULONG *)Value; /* 0 = off, 1 = on, 2 = dim */
+    if (state == 0U) {
+        if (__atomic_exchange_n(&ext->disp_off, 1, __ATOMIC_SEQ_CST) == 0) {
+            ws_log_write(FPC_LOG_PATH, "WinShengFpc: DISP_OFF\r\n");
+            qtee_fpc_set_display_off(TRUE);
+        }
+    } else {
+        if (__atomic_exchange_n(&ext->disp_off, 0, __ATOMIC_SEQ_CST) != 0) {
+            ws_log_write(FPC_LOG_PATH, "WinShengFpc: DISP_ON -> arm ldob9 refresh\r\n");
+            qtee_fpc_set_display_off(FALSE);
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -424,7 +451,12 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
                 (void)IoSetDeviceInterfaceState(&ext->iface_name, TRUE);
             }
             if (!ext->lpe_reg) {
-                (void)PoRegisterPowerSettingCallback(dev, kGuidLowPowerEpoch, fpc_lpe_callback, ext, &ext->lpe_reg);
+                NTSTATUS lpe_st = PoRegisterPowerSettingCallback(NULL, kGuidLowPowerEpoch, fpc_lpe_callback, ext, &ext->lpe_reg);
+                drv_log_kv("WinShengFpc: LPE cb reg st=", (int64_t)lpe_st, (uint64_t)(uintptr_t)ext->lpe_reg);
+            }
+            if (!ext->disp_reg) {
+                NTSTATUS disp_st = PoRegisterPowerSettingCallback(NULL, kGuidConsoleDisplayState, fpc_disp_callback, ext, &ext->disp_reg);
+                drv_log_kv("WinShengFpc: DISP cb reg st=", (int64_t)disp_st, (uint64_t)(uintptr_t)ext->disp_reg);
             }
             ext->started = TRUE;
             ws_log_write(FPC_LOG_PATH, "WinShengFpc: IRP_MN_START_DEVICE OK (GUID_DEVINTERFACE_BIOMETRIC_READER enabled)\r\n");
@@ -438,6 +470,10 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
         if (ext->lpe_reg) {
             PoUnregisterPowerSettingCallback(ext->lpe_reg);
             ext->lpe_reg = NULL;
+        }
+        if (ext->disp_reg) {
+            PoUnregisterPowerSettingCallback(ext->disp_reg);
+            ext->disp_reg = NULL;
         }
         if (ext->iface_registered) {
             (void)IoSetDeviceInterfaceState(&ext->iface_name, FALSE);
@@ -515,7 +551,7 @@ static void driver_unload(PDRIVER_OBJECT drv) {
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path) {
     (void)reg_path;
-    ws_log_write(FPC_LOG_PATH, "=== WinShengFpc v1.0.45.0 DriverEntry (SM8550 FPC1553 WBDI) ===\r\n");
+    ws_log_write(FPC_LOG_PATH, "=== WinShengFpc v1.0.46.0 DriverEntry (SM8550 FPC1553 WBDI) ===\r\n");
     drv->DriverExtension->AddDevice = add_device;
     drv->DriverUnload = driver_unload;
     drv->MajorFunction[IRP_MJ_CREATE] = dispatch_create_close;
