@@ -1,17 +1,35 @@
-# FpcFingerprint
+# FpcFingerprint (`WinShengFpc`)
 
 > [!CAUTION]
 > **分发声明：请勿将本项目及其发布文件发布或转载至酷安，严禁使用任何中国的网盘进行分发。**
 
-> [!NOTE]
-> **Status / 状态：Placeholder（占位仓库 / WIP）** — 本仓库用于承接小米平板 6S Pro (`sheng`, SM8550) 侧边指纹传感器在 Windows 11 ARM64 下的独立驱动开发（WBDI / Windows Hello），目前尚未开始正式代码提交。
+Native ARM64 Windows 11 WBDI Fingerprint Driver (`WinShengFpc.sys`) and Windows Biometric Framework (WBF) Engine Adapter (`WinShengFpcEngine.dll`) for the side-mounted FPC1553 sensor on **Xiaomi Pad 6S Pro 12.4 (`sheng`, Qualcomm SM8550)**.
 
-FPC (`fpc1020` / FPC1553) side-mounted fingerprint sensor driver (WBDI / Windows Hello Biometric) for Windows 11 ARM64 on Xiaomi Pad 6S Pro (`sheng`, Qualcomm SM8550).
+## Architecture
 
-## Planned Scope
+- **`WinShengFpc.sys`**: Freestanding ARM64 WDM WBDI driver (`ROOT\SHENG_FPC`) exposing `GUID_DEVINTERFACE_BIOMETRIC_READER` to `WbioSrvc`.
+  - Controls `GPIO 40` (IRQ) and `GPIO 41` (active-low RESET) via SM8550 TLMM, plus `ldob9` (`3.3V` NPM) via AOP `cmd-db` + `APPS_RSC` RPMh.
+  - Communicates directly with Qualcomm QTEE (`fpcsheng` TA and `keymaster64` Gatekeeper) over SMCInvoke + SHMBridge, acquiring RPMB listener `0x2000` only transiently during enrollment authorization to coexist cleanly with `NanosicKeyboard`.
+  - Persists the encrypted multi-finger template database atomically to `C:\Windows\System32\drivers\winsheng_fpc.db` (with `.bak` fallback) and writes capped (64 KiB) diagnostic logs to `C:\Windows\System32\drivers\winsheng_fpc.log`.
+- **`WinShengFpcEngine.dll`**: WBF Engine Adapter (`C:\Windows\System32\WinBioPlugins\WinShengFpcEngine.dll`, built with `FORCE_INTEGRITY`) bridging `WbioSrvc` to vendor `IOCTL_BFP_*` commands.
 
-- Standalone fingerprint sensor driver separated from `QcomSensors` TLMM IRQ/reset bring-up (`GPIO 40` IRQ / `GPIO 41` active-low RESET)
-- Sensor transport / TEE or SPI interface bring-up & Windows Biometric Driver Interface (WBDI) integration for Windows Hello
+## Firmware Requirement
+
+`fpcsheng.elf` (or `fpcsheng.mbn`) is proprietary Xiaomi/FPC/Qualcomm firmware and is **not** distributed in this repository. Copy it from your device's vendor firmware partition to:
+
+```text
+C:\Windows\System32\drivers\fpcsheng.elf
+```
+
+## Build & Install
+
+Requires `SM8550Kit` (`SM8550KIT_DIR` env var or `../SM8550Kit`) and Zig/Clang:
+
+```powershell
+python build_fpc.py
+```
+
+The packaged driver (`WinShengFpc.sys`, `WinShengFpcEngine.dll`, `WinShengFpc.inf`, `WinShengFpc.cat`, and `install_on_tablet.bat`) is generated under `out/WinShengFpc_pkg/`.
 
 Part of [`SharkyWoA/SharkyWoA-sheng`](https://github.com/SharkyWoA/SharkyWoA-sheng).
 

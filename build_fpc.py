@@ -51,6 +51,9 @@ def verify_pe_arm64(path: Path, expect_subsystem: int) -> None:
     print(f"[OK] Verified ARM64 PE32+: {path.name} ({len(data):,} bytes, subsystem={subsystem})")
 
 
+DRIVER_VERSION = "1.0.47.0"
+
+
 def main() -> int:
     fpc_dir = Path(__file__).resolve().parent
     dev_root = fpc_dir.parent
@@ -71,12 +74,13 @@ def main() -> int:
     zig = find_zig(dev_root)
     print(f"[INFO] Using Zig/Clang toolchain: {zig}")
 
-    # 1. Build import libs for ntoskrnl.exe (kernel) and kernel32.dll (user-mode engine adapter)
+    # 1. Build import lib for ntoskrnl.exe (kernel)
     nt_syms = [
         "MmMapIoSpace", "MmUnmapIoSpace", "MmAllocateContiguousMemorySpecifyCache",
         "MmFreeContiguousMemorySpecifyCache", "MmGetPhysicalAddress",
-        "ZwCreateFile", "ZwReadFile", "ZwWriteFile", "ZwDeviceIoControlFile", "ZwClose",
-        "ZwQueryInformationFile", "KeDelayExecutionThread", "KeStallExecutionProcessor", "KeQueryPerformanceCounter",
+        "ZwCreateFile", "ZwReadFile", "ZwWriteFile", "ZwFlushBuffersFile",
+        "ZwDeviceIoControlFile", "ZwClose", "ZwQueryInformationFile", "ZwSetInformationFile",
+        "KeDelayExecutionThread", "KeStallExecutionProcessor", "KeQueryPerformanceCounter",
         "IoCreateDevice", "IoDeleteDevice", "IoAttachDeviceToDeviceStack", "IoDetachDevice",
         "IoForwardIrpSynchronously", "IofCallDriver", "IofCompleteRequest",
         "IoRegisterDeviceInterface", "IoSetDeviceInterfaceState",
@@ -86,9 +90,6 @@ def main() -> int:
         "ExAllocatePool2", "ExFreePoolWithTag",
     ]
     nt_lib = make_import_lib(zig, obj_dir, "ntoskrnl.exe", nt_syms)
-
-    k32_syms = ["DeviceIoControl", "GetLastError", "GetProcessHeap", "HeapAlloc", "HeapFree"]
-    k32_lib = make_import_lib(zig, obj_dir, "kernel32.dll", k32_syms)
 
     # 2. Compile WinShengFpc.sys (freestanding ARM64 kernel driver)
     k_cflags = [
@@ -226,7 +227,7 @@ def main() -> int:
         "    exit /b 0\r\n"
         ")\r\n"
         "cd /d \"%~dp0\"\r\n"
-        "echo === WinShengFpc v1.0.31.0 Clean Upgrade Installer ===\r\n"
+        f"echo === WinShengFpc v{DRIVER_VERSION} Clean Upgrade Installer ===\r\n"
         "echo [1/6] Stopping WbioSrvc (force-kill if stuck) and removing old WinShengFpc devices/DriverStore...\r\n"
         "net stop WbioSrvc >nul 2>&1\r\n"
         "powershell -NoProfile -ExecutionPolicy Bypass -Command \""
@@ -238,7 +239,7 @@ def main() -> int:
         "  if ($l -match '(oem\\d+\\.inf)') { $cur = $Matches[1] } "
         "  if ($cur -and ($l -match 'winshengfpc\\.inf')) { Write-Host ('  deleting old ' + $cur); pnputil /delete-driver $cur /uninstall /force | Out-Null; $cur = $null } "
         "}\"\r\n"
-        "del /F /Q C:\\Users\\Public\\winsheng_fpc.log C:\\Users\\Public\\winsheng_eng.log >nul 2>&1\r\n"
+        "del /F /Q C:\\Windows\\System32\\drivers\\winsheng_fpc.log C:\\Users\\Public\\winsheng_fpc.log >nul 2>&1\r\n"
         "echo [2/6] Copying fpcsheng.elf and WinShengFpcEngine.dll (rename-if-locked)...\r\n"
         "if exist fpcsheng.elf copy /Y fpcsheng.elf C:\\Windows\\System32\\drivers\\fpcsheng.elf >nul\r\n"
         "if not exist C:\\Windows\\System32\\WinBioPlugins mkdir C:\\Windows\\System32\\WinBioPlugins\r\n"
@@ -252,7 +253,7 @@ def main() -> int:
         "    certutil -addstore -f ROOT winsheng_fpc_test.cer >nul\r\n"
         "    certutil -addstore -f TrustedPublisher winsheng_fpc_test.cer >nul\r\n"
         ")\r\n"
-        "echo [4/6] Installing WinShengFpc.inf v1.0.31.0 and creating ROOT\\SHENG_FPC...\r\n"
+        f"echo [4/6] Installing WinShengFpc.inf v{DRIVER_VERSION} and creating ROOT\\SHENG_FPC...\r\n"
         "pnputil /add-driver \"%~dp0WinShengFpc.inf\" /install\r\n"
         "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0create_root_dev.ps1\"\r\n"
         "echo [5/6] Restarting WbioSrvc...\r\n"
@@ -334,7 +335,7 @@ def main() -> int:
         "    move /Y C:\\Windows\\System32\\WinBioPlugins\\WinShengFpcEngine.dll C:\\Windows\\System32\\WinBioPlugins\\WinShengFpcEngine.dll.old >nul 2>&1\r\n"
         "    copy /Y \"%~dp0WinShengFpcEngine.dll\" C:\\Windows\\System32\\WinBioPlugins\\WinShengFpcEngine.dll >nul\r\n"
         ")\r\n"
-        "del /F /Q C:\\Users\\Public\\winsheng_fpc.log C:\\Users\\Public\\winsheng_eng.log >nul 2>&1\r\n"
+        "del /F /Q C:\\Windows\\System32\\drivers\\winsheng_fpc.log C:\\Users\\Public\\winsheng_fpc.log >nul 2>&1\r\n"
         "net start WbioSrvc >nul 2>&1\r\n"
         "timeout /t 2 /nobreak >nul\r\n"
         "powershell -NoProfile -ExecutionPolicy Bypass -Command \""
@@ -348,8 +349,7 @@ def main() -> int:
     grab_bat.write_text(
         "@echo off\r\n"
         "cd /d \"%~dp0\"\r\n"
-        "if exist C:\\Users\\Public\\winsheng_fpc.log copy /Y C:\\Users\\Public\\winsheng_fpc.log \"%~dp0winsheng_fpc.log\"\r\n"
-        "if exist C:\\Users\\Public\\winsheng_eng.log copy /Y C:\\Users\\Public\\winsheng_eng.log \"%~dp0winsheng_eng.log\"\r\n"
+        "if exist C:\\Windows\\System32\\drivers\\winsheng_fpc.log copy /Y C:\\Windows\\System32\\drivers\\winsheng_fpc.log \"%~dp0winsheng_fpc.log\"\r\n"
         "echo [OK] Copied logs to %~dp0\r\n"
         "pause\r\n",
         encoding="ascii",

@@ -6,7 +6,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Biometric
 ClassGuid   = {53D29EF7-377C-4D14-864B-EB3A85769359}
 Provider    = %ManufacturerName%
-DriverVer   = 12/07/2026,1.0.46.0
+DriverVer   = 12/09/2026,1.0.47.0
 CatalogFile = WinShengFpc.cat
 PnpLockdown = 1
 

@@ -266,9 +266,12 @@ typedef struct _BFP_ENROLL_COMMIT {
     uint32_t DatabaseBytes;
 } BFP_ENROLL_COMMIT;
 
+#define BFP_MATCH_FLAG_ALLOW_PRUNE 0x00000001u
+
 typedef struct _BFP_MATCH_REQUEST {
     BFP_CAPTURE_TOKEN Token;
     uint32_t          CandidateCount;
+    uint32_t          Flags;
 } BFP_MATCH_REQUEST;
 
 typedef struct _BFP_MATCH_CANDIDATE {
@@ -282,6 +285,7 @@ typedef struct _BFP_IDENTIFY_RESULT {
     uint32_t FingerId;
     uint32_t TemplateId;
     uint32_t CandidateIndex;
+    uint32_t RejectDetail;
 } BFP_IDENTIFY_RESULT;
 
 typedef struct _BFP_ENROLLMENT_RECORD {

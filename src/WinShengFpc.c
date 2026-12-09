@@ -15,7 +15,6 @@
 #include "WinShengFpc.h"
 #include "QteeFpc.h"
 
-#define FPC_LOG_PATH L"\\??\\C:\\Users\\Public\\winsheng_fpc.log"
 #define FPC_DRV_POOL 0x44504657U /* 'WFPD' */
 
 /* GUID_LOW_POWER_EPOCH = {81cd32e0-7833-44f3-8737-7081f38d1f70} (Modern Standby S0ix) */
@@ -45,28 +44,47 @@ DLLIMPORT NTSTATUS NTAPI IoSetDeviceInterfaceState(
 DLLIMPORT void NTAPI RtlFreeUnicodeString(PUNICODE_STRING UnicodeString);
 
 typedef struct _FPC_DEV_EXT {
-    PDEVICE_OBJECT   fdo;
-    PDEVICE_OBJECT   pdo;
-    PDEVICE_OBJECT   lower_dev;
-    UNICODE_STRING   iface_name;
-    BOOLEAN          iface_registered;
-    BOOLEAN          started;
+    PDEVICE_OBJECT    fdo;
+    PDEVICE_OBJECT    pdo;
+    PDEVICE_OBJECT    lower_dev;
+    UNICODE_STRING    iface_name;
+    BOOLEAN           iface_registered;
+    BOOLEAN           started;
     volatile uint8_t *tlmm_va;
-    volatile LONG    cancel_flag;
-    volatile LONG    in_sleep;
-    volatile LONG    in_d3;
-    volatile LONG    in_s0ix;
-    volatile LONG    disp_off;
-    PVOID            lpe_reg;
-    PVOID            disp_reg;
-    uint32_t         nonce_seq;
+    volatile LONG     active_io;
+    volatile LONG     removing;
+    volatile LONG     capture_in_flight;
+    volatile LONG     cancel_flag;
+    volatile LONG     in_sleep;
+    volatile LONG     in_d3;
+    volatile LONG     in_s0ix;
+    volatile LONG     disp_off;
+    PVOID             lpe_reg;
+    PVOID             disp_reg;
+    uint32_t          nonce_seq;
     BFP_CAPTURE_TOKEN last_token;
-    BOOLEAN          has_capture;
-    BOOLEAN          enroll_active;
-    uint32_t         last_enroll_rem;
-    int64_t          last_cap_tick;
+    BOOLEAN           has_capture;
+    BOOLEAN           enroll_active;
+    uint32_t          last_enroll_rem;
+    int64_t           last_cap_tick;
 } FPC_DEV_EXT;
 
+static BOOLEAN fpc_io_enter(FPC_DEV_EXT *ext) {
+    if (__atomic_load_n(&ext->removing, __ATOMIC_ACQUIRE) != 0) return FALSE;
+    __atomic_add_fetch(&ext->active_io, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&ext->removing, __ATOMIC_ACQUIRE) != 0) {
+        __atomic_sub_fetch(&ext->active_io, 1, __ATOMIC_SEQ_CST);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void fpc_io_leave(FPC_DEV_EXT *ext) {
+    __atomic_sub_fetch(&ext->active_io, 1, __ATOMIC_SEQ_CST);
+}
+
+/* Power setting callbacks can execute at elevated IRQL or during storage D3 transitions:
+ * NEVER perform file I/O or blocking waits here — atomic state updates only! */
 static NTSTATUS fpc_lpe_callback(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
     (void)SettingGuid;
     FPC_DEV_EXT *ext = (FPC_DEV_EXT *)Context;
@@ -74,10 +92,8 @@ static NTSTATUS fpc_lpe_callback(const void *SettingGuid, PVOID Value, ULONG Val
     ULONG entering = *(const ULONG *)Value;
     if (entering) {
         __atomic_store_n(&ext->in_s0ix, 1, __ATOMIC_RELEASE);
-        ws_log_write(FPC_LOG_PATH, "WinShengFpc: LPE enter_s0ix\r\n");
     } else {
         __atomic_store_n(&ext->in_s0ix, 0, __ATOMIC_RELEASE);
-        ws_log_write(FPC_LOG_PATH, "WinShengFpc: LPE exit_s0ix -> notify_resume\r\n");
         qtee_fpc_notify_resume();
     }
     return STATUS_SUCCESS;
@@ -90,12 +106,10 @@ static NTSTATUS fpc_disp_callback(const void *SettingGuid, PVOID Value, ULONG Va
     ULONG state = *(const ULONG *)Value; /* 0 = off, 1 = on, 2 = dim */
     if (state == 0U) {
         if (__atomic_exchange_n(&ext->disp_off, 1, __ATOMIC_SEQ_CST) == 0) {
-            ws_log_write(FPC_LOG_PATH, "WinShengFpc: DISP_OFF\r\n");
             qtee_fpc_set_display_off(TRUE);
         }
     } else {
         if (__atomic_exchange_n(&ext->disp_off, 0, __ATOMIC_SEQ_CST) != 0) {
-            ws_log_write(FPC_LOG_PATH, "WinShengFpc: DISP_ON -> arm ldob9 refresh\r\n");
             qtee_fpc_set_display_off(FALSE);
         }
     }
@@ -119,23 +133,16 @@ static NTSTATUS complete_irp(PIRP irp, NTSTATUS status, ULONG_PTR info) {
 }
 
 static NTSTATUS dispatch_create_close(PDEVICE_OBJECT dev, PIRP irp) {
-    (void)dev;
+    FPC_DEV_EXT *ext = (FPC_DEV_EXT *)dev->DeviceExtension;
+    PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
+    if (sp->MajorFunction == IRP_MJ_CREATE &&
+        __atomic_load_n(&ext->removing, __ATOMIC_ACQUIRE) != 0) {
+        return complete_irp(irp, STATUS_NO_SUCH_DEVICE, 0);
+    }
     return complete_irp(irp, STATUS_SUCCESS, 0);
 }
 
-static void drv_log_kv(const char *prefix, int64_t val, uint64_t aux) {
-    char line[160];
-    size_t pos = 0;
-    ws_append_str(line, sizeof(line), &pos, prefix);
-    ws_append_i64(line, sizeof(line), &pos, val);
-    ws_append_str(line, sizeof(line), &pos, " aux=0x");
-    ws_append_u64(line, sizeof(line), &pos, aux, 1);
-    ws_append_str(line, sizeof(line), &pos, "\r\n");
-    ws_log_write(FPC_LOG_PATH, line);
-}
-
-static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
-    FPC_DEV_EXT *ext = (FPC_DEV_EXT *)dev->DeviceExtension;
+static NTSTATUS dispatch_ioctl_inner(FPC_DEV_EXT *ext, PIRP irp) {
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
     ULONG code = sp->Parameters.DeviceIoControl.IoControlCode;
     ULONG in_len = sp->Parameters.DeviceIoControl.InputBufferLength;
@@ -177,9 +184,19 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             memcpy(buf, &needed, sizeof(needed));
             return complete_irp(irp, STATUS_SUCCESS, sizeof(needed));
         }
-        ext->cancel_flag = 0;
+        /* Cancel any in-flight capture and wait briefly for it to exit cleanly */
+        __atomic_store_n(&ext->cancel_flag, 1, __ATOMIC_SEQ_CST);
+        for (unsigned w = 0; w < 40U && __atomic_load_n(&ext->capture_in_flight, __ATOMIC_ACQUIRE) != 0; ++w) {
+            ws_sleep_ms(5);
+        }
+        if (ext->enroll_active) {
+            qtee_fpc_discard_enroll();
+            ext->enroll_active = FALSE;
+        }
         ext->has_capture = FALSE;
-        ext->enroll_active = FALSE;
+        memset(&ext->last_token, 0, sizeof(ext->last_token));
+        __atomic_store_n(&ext->cancel_flag, 0, __ATOMIC_SEQ_CST);
+
         BOOLEAN ok = qtee_fpc_ensure_ready(ext->tlmm_va);
         WS_WINBIO_DIAGNOSTICS *d = (WS_WINBIO_DIAGNOSTICS *)buf;
         memset(d, 0, sizeof(*d));
@@ -226,6 +243,15 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             memcpy(buf, &needed, sizeof(needed));
             return complete_irp(irp, STATUS_SUCCESS, sizeof(needed));
         }
+        if (__atomic_exchange_n(&ext->capture_in_flight, 1, __ATOMIC_SEQ_CST) != 0) {
+            WS_WINBIO_CAPTURE_DATA *busy_out = (WS_WINBIO_CAPTURE_DATA *)buf;
+            memset(busy_out, 0, needed);
+            busy_out->PayloadSize = needed;
+            busy_out->WinBioHresult = WS_WINBIO_E_DEVICE_BUSY;
+            busy_out->SensorStatus = WINBIO_SENSOR_BUSY;
+            return complete_irp(irp, STATUS_SUCCESS, needed);
+        }
+
         uint8_t purpose = WINBIO_PURPOSE_IDENTIFY;
         uint8_t flags = WINBIO_DATA_FLAG_RAW;
         if (in_len >= sizeof(WS_WINBIO_CAPTURE_PARAMETERS) && buf) {
@@ -233,19 +259,20 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             purpose = cp->Purpose;
             flags = cp->Flags;
         }
-        ext->cancel_flag = 0;
+        __atomic_store_n(&ext->cancel_flag, 0, __ATOMIC_SEQ_CST);
+        ext->has_capture = FALSE;
         uint32_t detail = 0;
-        /* Only wait for finger-lost between consecutive enrollment taps or rapid retries (< 600ms).
-         * On a fresh lock-screen unlock (IDENTIFY), capture immediately if finger is already on sensor! */
-        LARGE_INTEGER freq = { .QuadPart = 0 };
-        LARGE_INTEGER now = KeQueryPerformanceCounter(&freq);
-        BOOLEAN rapid_retry = (ext->last_cap_tick != 0 && freq.QuadPart > 0 &&
-                               (now.QuadPart - ext->last_cap_tick) < (freq.QuadPart * 6LL / 10LL));
-        BOOLEAN wait_lost = ((purpose & WINBIO_PURPOSE_ENROLL) != 0) || rapid_retry;
+
+        /* Enrollment uses strict_lift=TRUE (zones==0 + 25ms settle) for crisp distinct samples;
+         * unlock uses relaxed wet baseline calibration (strict_lift=FALSE) in QteeFpc.c. */
+        BOOLEAN is_enroll = ((purpose & WINBIO_PURPOSE_ENROLL) != 0);
+
         int32_t rc = qtee_fpc_capture_finger(ext->tlmm_va, &ext->cancel_flag,
                                              (volatile const BOOLEAN *)&irp->Cancel,
-                                             wait_lost, 30000U, &detail);
-        ext->last_cap_tick = KeQueryPerformanceCounter(NULL).QuadPart;
+                                             TRUE, is_enroll, 30000U, &detail);
+        if (rc != -7) {
+            ext->last_cap_tick = KeQueryPerformanceCounter(NULL).QuadPart;
+        }
         if (rc != 0 && rc != -7) {
             ws_sleep_ms(30);
         }
@@ -278,6 +305,7 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             cbir->Token.Purpose = purpose;
             cbir->Token.Nonce = kBfpCaptureFormat;
             cbir->Token.Nonce.Data1 ^= ext->nonce_seq;
+            cbir->Token.Nonce.Data2 ^= (uint16_t)(ext->last_cap_tick & 0xFFFFLL);
             ext->last_token = cbir->Token;
             ext->has_capture = TRUE;
         } else if (rc == -7) {
@@ -288,6 +316,7 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             out->SensorStatus = WINBIO_SENSOR_REJECT;
             out->RejectDetail = WINBIO_FP_POOR_QUALITY;
         }
+        __atomic_store_n(&ext->capture_in_flight, 0, __ATOMIC_RELEASE);
         return complete_irp(irp, STATUS_SUCCESS, needed);
     }
 
@@ -304,7 +333,7 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
 
     case IOCTL_BFP_BEGIN_ENROLL: {
         int32_t rc = qtee_fpc_begin_enroll();
-        drv_log_kv("WinShengFpc: BEGIN_ENROLL rc=", rc, 0);
+        qtee_fpc_log_kv("WinShengFpc: BEGIN_ENROLL rc=", rc, 0);
         if (rc != 0) return complete_irp(irp, STATUS_UNSUCCESSFUL, 0);
         ext->enroll_active = TRUE;
         ext->last_enroll_rem = 0xFFFFFFFFU;
@@ -315,6 +344,7 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         if (out_len < sizeof(BFP_ENROLL_STATUS)) return complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0);
         uint32_t rem = 0;
         int32_t rc = qtee_fpc_enroll_sample(&rem);
+        ext->has_capture = FALSE;
         BFP_ENROLL_STATUS *st = (BFP_ENROLL_STATUS *)buf;
         memset(st, 0, sizeof(*st));
         st->PayloadSize = (uint32_t)sizeof(*st);
@@ -330,9 +360,11 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             ext->last_enroll_rem = rem;
             st->WinBioHresult = WS_WINBIO_I_MORE_DATA;
         } else {
-            /* Same spot / no new coverage added: guide user to shift finger angle slightly */
+            /* rc==8: duplicate/same spot; rc==9: moved too far from stitched mosaic (no overlap) */
             st->WinBioHresult = WS_WINBIO_E_BAD_CAPTURE;
-            st->RejectDetail = (rc == 8) ? WINBIO_FP_TOO_SKEWED : WINBIO_FP_POOR_QUALITY;
+            if (rc == 8) st->RejectDetail = WINBIO_FP_MERGE_FAILURE;
+            else if (rc == 9) st->RejectDetail = WINBIO_FP_TOO_SKEWED;
+            else st->RejectDetail = WINBIO_FP_POOR_QUALITY;
         }
         return complete_irp(irp, STATUS_SUCCESS, sizeof(*st));
     }
@@ -342,8 +374,9 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         uint32_t fid = 0, db_sz = 0;
         uint8_t *db_blob = NULL;
         int32_t rc = qtee_fpc_end_enroll_and_export(&fid, &db_blob, &db_sz);
-        drv_log_kv("WinShengFpc: COMMIT_ENROLL rc=", rc, ((uint64_t)fid << 32) | db_sz);
+        qtee_fpc_log_kv("WinShengFpc: COMMIT_ENROLL rc=", rc, ((uint64_t)fid << 32) | db_sz);
         ext->enroll_active = FALSE;
+        ext->has_capture = FALSE;
         if (rc != 0 || !db_blob || !db_sz) {
             qtee_fpc_free_blob(db_blob);
             return complete_irp(irp, STATUS_UNSUCCESSFUL, 0);
@@ -364,7 +397,11 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
     }
 
     case IOCTL_BFP_DISCARD_ENROLL: {
-        ext->enroll_active = FALSE;
+        if (ext->enroll_active) {
+            qtee_fpc_discard_enroll();
+            ext->enroll_active = FALSE;
+        }
+        ext->has_capture = FALSE;
         return complete_irp(irp, STATUS_SUCCESS, 0);
     }
 
@@ -383,12 +420,23 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         if (in_len < sizeof(BFP_MATCH_REQUEST) || out_len < sizeof(BFP_IDENTIFY_RESULT)) {
             return complete_irp(irp, STATUS_BUFFER_TOO_SMALL, 0);
         }
+        if (!ext->has_capture) {
+            return complete_irp(irp, STATUS_INVALID_PARAMETER, 0);
+        }
         /* Copy input buffer before writing output (METHOD_BUFFERED shares SystemBuffer) */
         uint8_t *in_copy = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, in_len, FPC_DRV_POOL);
         if (!in_copy) return complete_irp(irp, STATUS_INSUFFICIENT_RESOURCES, 0);
         memcpy(in_copy, buf, in_len);
 
         BFP_MATCH_REQUEST *req = (BFP_MATCH_REQUEST *)in_copy;
+        if (memcmp(&req->Token.Nonce, &ext->last_token.Nonce, sizeof(WS_GUID)) != 0) {
+            ExFreePoolWithTag(in_copy, FPC_DRV_POOL);
+            return complete_irp(irp, STATUS_INVALID_PARAMETER, 0);
+        }
+        /* Consume capture token immediately so the TA sample cannot be replayed */
+        ext->has_capture = FALSE;
+        memset(&ext->last_token, 0, sizeof(ext->last_token));
+
         BFP_IDENTIFY_RESULT res;
         memset(&res, 0, sizeof(res));
         res.PayloadSize = (uint32_t)sizeof(res);
@@ -399,11 +447,11 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
         uint32_t valid_fids[BFP_MAX_CANDIDATES];
         uint32_t valid_cnt = 0;
         uint32_t off = (uint32_t)sizeof(BFP_MATCH_REQUEST);
-        for (uint32_t idx = 0; idx < req->CandidateCount && off + sizeof(BFP_MATCH_CANDIDATE) <= in_len; ++idx) {
+        for (uint32_t idx = 0; idx < req->CandidateCount && off <= in_len && (in_len - off) >= sizeof(BFP_MATCH_CANDIDATE); ++idx) {
             BFP_MATCH_CANDIDATE cand;
             memcpy(&cand, in_copy + off, sizeof(cand));
             off += (uint32_t)sizeof(cand);
-            if (cand.DatabaseBytes == 0 || off + cand.DatabaseBytes > in_len) break;
+            if (cand.DatabaseBytes == 0 || cand.DatabaseBytes > (in_len - off)) break;
             if (idx == 0) {
                 fb_blob = in_copy + off;
                 fb_sz = cand.DatabaseBytes;
@@ -413,16 +461,23 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
             }
             off += cand.DatabaseBytes;
         }
+        BOOLEAN allow_prune = ((req->Flags & BFP_MATCH_FLAG_ALLOW_PRUNE) != 0U);
         uint32_t matched_fid = 0;
-        if (qtee_fpc_identify_loaded(ext->tlmm_va, fb_blob, fb_sz, valid_fids, valid_cnt, &matched_fid) == 0 && matched_fid != 0) {
-            for (uint32_t idx = 0; idx < valid_cnt; ++idx) {
-                if (valid_fids[idx] == matched_fid) {
-                    res.Matched = 1;
-                    res.FingerId = matched_fid;
-                    res.TemplateId = matched_fid;
-                    res.CandidateIndex = idx;
-                    break;
+        uint32_t reject_detail = 0;
+        if (qtee_fpc_identify_loaded(ext->tlmm_va, fb_blob, fb_sz, valid_fids, valid_cnt, allow_prune,
+                                     &matched_fid, &reject_detail) == 0) {
+            if (matched_fid != 0) {
+                for (uint32_t idx = 0; idx < valid_cnt; ++idx) {
+                    if (valid_fids[idx] == matched_fid) {
+                        res.Matched = 1;
+                        res.FingerId = matched_fid;
+                        res.TemplateId = matched_fid;
+                        res.CandidateIndex = idx;
+                        break;
+                    }
                 }
+            } else {
+                res.RejectDetail = reject_detail;
             }
         }
         ExFreePoolWithTag(in_copy, FPC_DRV_POOL);
@@ -435,6 +490,16 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
     }
 }
 
+static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
+    FPC_DEV_EXT *ext = (FPC_DEV_EXT *)dev->DeviceExtension;
+    if (!fpc_io_enter(ext)) {
+        return complete_irp(irp, STATUS_NO_SUCH_DEVICE, 0);
+    }
+    NTSTATUS st = dispatch_ioctl_inner(ext, irp);
+    fpc_io_leave(ext);
+    return st;
+}
+
 static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
     FPC_DEV_EXT *ext = (FPC_DEV_EXT *)dev->DeviceExtension;
     PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(irp);
@@ -443,6 +508,7 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
     if (minor == IRP_MN_START_DEVICE) {
         NTSTATUS st = IoForwardIrpSynchronously(ext->lower_dev, irp) ? irp->IoStatus.Status : STATUS_UNSUCCESSFUL;
         if (NT_SUCCESS(st)) {
+            __atomic_store_n(&ext->removing, 0, __ATOMIC_SEQ_CST);
             if (!ext->tlmm_va) {
                 PHYSICAL_ADDRESS pa = { .QuadPart = (LONGLONG)SM8550_PA_TLMM };
                 ext->tlmm_va = (volatile uint8_t *)MmMapIoSpace(pa, SM8550_SZ_TLMM, MmNonCached);
@@ -452,21 +518,38 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
             }
             if (!ext->lpe_reg) {
                 NTSTATUS lpe_st = PoRegisterPowerSettingCallback(NULL, kGuidLowPowerEpoch, fpc_lpe_callback, ext, &ext->lpe_reg);
-                drv_log_kv("WinShengFpc: LPE cb reg st=", (int64_t)lpe_st, (uint64_t)(uintptr_t)ext->lpe_reg);
+                qtee_fpc_log_kv("WinShengFpc: LPE cb reg st=", (int64_t)lpe_st, (uint64_t)(uintptr_t)ext->lpe_reg);
             }
             if (!ext->disp_reg) {
                 NTSTATUS disp_st = PoRegisterPowerSettingCallback(NULL, kGuidConsoleDisplayState, fpc_disp_callback, ext, &ext->disp_reg);
-                drv_log_kv("WinShengFpc: DISP cb reg st=", (int64_t)disp_st, (uint64_t)(uintptr_t)ext->disp_reg);
+                qtee_fpc_log_kv("WinShengFpc: DISP cb reg st=", (int64_t)disp_st, (uint64_t)(uintptr_t)ext->disp_reg);
             }
             ext->started = TRUE;
-            ws_log_write(FPC_LOG_PATH, "WinShengFpc: IRP_MN_START_DEVICE OK (GUID_DEVINTERFACE_BIOMETRIC_READER enabled)\r\n");
+            qtee_fpc_log("WinShengFpc: IRP_MN_START_DEVICE OK (GUID_DEVINTERFACE_BIOMETRIC_READER enabled)\r\n");
             (void)qtee_fpc_ensure_ready(ext->tlmm_va);
         }
         return complete_irp(irp, st, irp->IoStatus.Information);
     }
 
+    if (minor == IRP_MN_STOP_DEVICE || minor == IRP_MN_SURPRISE_REMOVAL) {
+        __atomic_store_n(&ext->cancel_flag, 1, __ATOMIC_SEQ_CST);
+        if (ext->iface_registered) {
+            (void)IoSetDeviceInterfaceState(&ext->iface_name, FALSE);
+        }
+        IoSkipCurrentIrpStackLocation(irp);
+        return IoCallDriver(ext->lower_dev, irp);
+    }
+
     if (minor == IRP_MN_REMOVE_DEVICE) {
-        ext->cancel_flag = 1;
+        __atomic_store_n(&ext->removing, 1, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&ext->cancel_flag, 1, __ATOMIC_SEQ_CST);
+        if (ext->iface_registered) {
+            (void)IoSetDeviceInterfaceState(&ext->iface_name, FALSE);
+        }
+        /* Wait for all in-flight IOCTLs to drain before unmapping MMIO or deleting FDO */
+        for (unsigned w = 0; w < 1000U && __atomic_load_n(&ext->active_io, __ATOMIC_ACQUIRE) > 0; ++w) {
+            ws_sleep_ms(5);
+        }
         if (ext->lpe_reg) {
             PoUnregisterPowerSettingCallback(ext->lpe_reg);
             ext->lpe_reg = NULL;
@@ -476,7 +559,6 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
             ext->disp_reg = NULL;
         }
         if (ext->iface_registered) {
-            (void)IoSetDeviceInterfaceState(&ext->iface_name, FALSE);
             RtlFreeUnicodeString(&ext->iface_name);
             ext->iface_registered = FALSE;
         }
@@ -503,16 +585,13 @@ static NTSTATUS dispatch_power(PDEVICE_OBJECT dev, PIRP irp) {
         if (sp->Parameters.Power.Type == SystemPowerState) {
             if (sp->Parameters.Power.State != 1U /* PowerSystemWorking */) {
                 __atomic_store_n(&ext->in_sleep, 1, __ATOMIC_RELEASE);
-                ws_log_write(FPC_LOG_PATH, "WinShengFpc: Power Sx enter\r\n");
             } else if (__atomic_exchange_n(&ext->in_sleep, 0, __ATOMIC_SEQ_CST) != 0) {
-                ws_log_write(FPC_LOG_PATH, "WinShengFpc: Power S0 resume -> notify_resume\r\n");
                 qtee_fpc_notify_resume();
             }
         } else if (sp->Parameters.Power.Type == DevicePowerState) {
             if (sp->Parameters.Power.State != PowerDeviceD0) {
                 __atomic_store_n(&ext->in_d3, 1, __ATOMIC_RELEASE);
             } else if (__atomic_exchange_n(&ext->in_d3, 0, __ATOMIC_SEQ_CST) != 0) {
-                ws_log_write(FPC_LOG_PATH, "WinShengFpc: Power D0 resume -> notify_resume\r\n");
                 qtee_fpc_notify_resume();
             }
         }
@@ -524,7 +603,8 @@ static NTSTATUS dispatch_power(PDEVICE_OBJECT dev, PIRP irp) {
 
 static NTSTATUS add_device(PDRIVER_OBJECT drv, PDEVICE_OBJECT pdo) {
     PDEVICE_OBJECT fdo = NULL;
-    NTSTATUS st = IoCreateDevice(drv, sizeof(FPC_DEV_EXT), NULL, FILE_DEVICE_BIOMETRIC, 0, FALSE, &fdo);
+    NTSTATUS st = IoCreateDevice(drv, sizeof(FPC_DEV_EXT), NULL, FILE_DEVICE_BIOMETRIC,
+                                 FILE_DEVICE_SECURE_OPEN, FALSE, &fdo);
     if (!NT_SUCCESS(st)) return st;
 
     FPC_DEV_EXT *ext = (FPC_DEV_EXT *)fdo->DeviceExtension;
@@ -551,7 +631,7 @@ static void driver_unload(PDRIVER_OBJECT drv) {
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path) {
     (void)reg_path;
-    ws_log_write(FPC_LOG_PATH, "=== WinShengFpc v1.0.46.0 DriverEntry (SM8550 FPC1553 WBDI) ===\r\n");
+    qtee_fpc_log("=== WinShengFpc v1.0.47.0 DriverEntry (SM8550 FPC1553 WBDI) ===\r\n");
     drv->DriverExtension->AddDevice = add_device;
     drv->DriverUnload = driver_unload;
     drv->MajorFunction[IRP_MJ_CREATE] = dispatch_create_close;
