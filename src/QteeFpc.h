@@ -1,0 +1,47 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/*
+ * QteeFpc.h - Native SM8550 QTEE SMCInvoke + SHMBridge + RPMB + FPC1553 TA
+ * + Keymaster64 Gatekeeper client for Xiaomi Pad 6S Pro (sheng).
+ */
+#ifndef QTEE_FPC_H
+#define QTEE_FPC_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include "win_nt_min.h"
+
+/* Safe capped diagnostic logging (PASSIVE_LEVEL only, protected drivers dir) */
+void    qtee_fpc_log(const char *msg);
+void    qtee_fpc_log_kv(const char *prefix, int64_t val, uint64_t aux);
+
+/* Initialize QTEE session (SMCInvoke, SHMBridge, RPMB listener, fpcsheng TA, keymaster64). */
+BOOLEAN qtee_fpc_ensure_ready(volatile uint8_t *tlmm_va);
+void    qtee_fpc_notify_resume(void);
+void    qtee_fpc_set_display_off(BOOLEAN disp_off);
+void    qtee_fpc_shutdown(void);
+
+/* Sensor operations */
+int32_t qtee_fpc_sensor_init(volatile uint8_t *tlmm_va);
+int32_t qtee_fpc_sensor_deep_sleep(void);
+int32_t qtee_fpc_capture_finger(volatile uint8_t *tlmm_va, volatile LONG *cancel_flag,
+                                volatile const BOOLEAN *irp_cancel,
+                                BOOLEAN wait_finger_lost_first,
+                                BOOLEAN strict_lift,
+                                uint32_t timeout_ms, uint32_t *capture_detail);
+
+/* Biometric / Enrollment / Identification operations */
+int32_t qtee_fpc_bio_init(void);
+int32_t qtee_fpc_begin_enroll(void);
+int32_t qtee_fpc_enroll_sample(uint32_t *remaining_out);
+int32_t qtee_fpc_end_enroll_and_export(uint32_t *finger_id_out, uint8_t **db_blob_out, uint32_t *db_size_out);
+void    qtee_fpc_discard_enroll(void);
+int32_t qtee_fpc_identify_loaded(volatile uint8_t *tlmm_va,
+                                 const uint8_t *fallback_db, uint32_t fallback_sz,
+                                 const uint32_t *valid_fids, uint32_t valid_cnt,
+                                 BOOLEAN allow_prune,
+                                 uint32_t *matched_finger_id,
+                                 uint32_t *reject_detail_out);
+
+void    qtee_fpc_free_blob(void *ptr);
+
+#endif /* QTEE_FPC_H */
