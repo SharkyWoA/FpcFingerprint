@@ -17,13 +17,7 @@
 
 #define FPC_DRV_POOL 0x44504657U /* 'WFPD' */
 
-/* GUID_LOW_POWER_EPOCH = {81cd32e0-7833-44f3-8737-7081f38d1f70} (Modern Standby S0ix) */
-static const uint8_t kGuidLowPowerEpoch[16] = {
-    0xE0, 0x32, 0xCD, 0x81, 0x33, 0x78, 0xF3, 0x44,
-    0x87, 0x37, 0x70, 0x81, 0xF3, 0x8D, 0x1F, 0x70
-};
-
-/* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} (0=off, 1=on, 2=dim) */
+/* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} (0=all displays off / Modern Standby, 1=on, 2=dim) */
 static const uint8_t kGuidConsoleDisplayState[16] = {
     0x56, 0x95, 0xE6, 0x6F, 0x4A, 0x70, 0xA0, 0x47,
     0x8F, 0x24, 0xC2, 0x8D, 0x93, 0x6F, 0xDA, 0x47
@@ -85,34 +79,23 @@ static void fpc_io_leave(FPC_DEV_EXT *ext) {
 
 /* Power setting callbacks can execute at elevated IRQL or during storage D3 transitions:
  * NEVER perform file I/O or blocking waits here — atomic state updates only! */
-static NTSTATUS fpc_lpe_callback(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
-    (void)SettingGuid;
-    FPC_DEV_EXT *ext = (FPC_DEV_EXT *)Context;
-    if (!ext || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
-    ULONG entering = *(const ULONG *)Value;
-    if (entering) {
-        __atomic_store_n(&ext->in_s0ix, 1, __ATOMIC_RELEASE);
-        qtee_fpc_set_s0ix(TRUE);
-    } else {
-        __atomic_store_n(&ext->in_s0ix, 0, __ATOMIC_RELEASE);
-        qtee_fpc_set_s0ix(FALSE);
-        qtee_fpc_notify_resume();
-    }
-    return STATUS_SUCCESS;
-}
-
 static NTSTATUS fpc_disp_callback(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
     (void)SettingGuid;
     FPC_DEV_EXT *ext = (FPC_DEV_EXT *)Context;
     if (!ext || !Value || ValueLength < sizeof(ULONG)) return STATUS_SUCCESS;
-    ULONG state = *(const ULONG *)Value; /* 0 = off, 1 = on, 2 = dim */
+    ULONG state = *(const ULONG *)Value; /* 0 = off / Modern Standby, 1 = on, 2 = dim */
     if (state == 0U) {
         if (__atomic_exchange_n(&ext->disp_off, 1, __ATOMIC_SEQ_CST) == 0) {
+            __atomic_store_n(&ext->in_s0ix, 1, __ATOMIC_RELEASE);
+            qtee_fpc_set_s0ix(TRUE);
             qtee_fpc_set_display_off(TRUE);
         }
     } else {
         if (__atomic_exchange_n(&ext->disp_off, 0, __ATOMIC_SEQ_CST) != 0) {
+            __atomic_store_n(&ext->in_s0ix, 0, __ATOMIC_RELEASE);
+            qtee_fpc_set_s0ix(FALSE);
             qtee_fpc_set_display_off(FALSE);
+            qtee_fpc_notify_resume();
         }
     }
     return STATUS_SUCCESS;
@@ -518,10 +501,6 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
             }
             if (ext->iface_registered) {
                 (void)IoSetDeviceInterfaceState(&ext->iface_name, TRUE);
-            }
-            if (!ext->lpe_reg) {
-                NTSTATUS lpe_st = PoRegisterPowerSettingCallback(NULL, kGuidLowPowerEpoch, fpc_lpe_callback, ext, &ext->lpe_reg);
-                qtee_fpc_log_kv("WinShengFpc: LPE cb reg st=", (int64_t)lpe_st, (uint64_t)(uintptr_t)ext->lpe_reg);
             }
             if (!ext->disp_reg) {
                 NTSTATUS disp_st = PoRegisterPowerSettingCallback(NULL, kGuidConsoleDisplayState, fpc_disp_callback, ext, &ext->disp_reg);
