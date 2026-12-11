@@ -18,6 +18,8 @@ void    qtee_fpc_log_kv(const char *prefix, int64_t val, uint64_t aux);
 BOOLEAN qtee_fpc_ensure_ready(volatile uint8_t *tlmm_va);
 void    qtee_fpc_notify_resume(void);
 void    qtee_fpc_set_display_off(BOOLEAN disp_off);
+void    qtee_fpc_set_s0ix(BOOLEAN in_s0ix);
+void    qtee_fpc_wake_waiters(void);
 void    qtee_fpc_shutdown(void);
 
 /* Sensor operations */

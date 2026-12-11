@@ -172,7 +172,10 @@ typedef struct _FPC_STATE {
     volatile LONG busy;
     volatile LONG resume_pending;
     volatile LONG disp_off;
+    volatile LONG in_s0ix;
     volatile LONG ldob9_refresh_pending;
+    volatile LONG wake_ev_inited;
+    KEVENT        standby_wake_ev;
     BOOLEAN       ready;
     BOOLEAN       shm_probed;
     BOOLEAN       shm_enabled;
@@ -1341,16 +1344,37 @@ BOOLEAN qtee_fpc_ensure_ready(volatile uint8_t *tlmm_va) {
     return ok;
 }
 
+static void fpc_ensure_wake_ev(void) {
+    if (__atomic_exchange_n(&g_fpc.wake_ev_inited, 1, __ATOMIC_ACQ_REL) == 0) {
+        KeInitializeEvent(&g_fpc.standby_wake_ev, SynchronizationEvent, FALSE);
+    }
+}
+
+void qtee_fpc_wake_waiters(void) {
+    if (__atomic_load_n(&g_fpc.wake_ev_inited, __ATOMIC_ACQUIRE) != 0) {
+        KeSetEvent(&g_fpc.standby_wake_ev, IO_NO_INCREMENT, FALSE);
+    }
+}
+
 void qtee_fpc_notify_resume(void) {
     __atomic_store_n(&g_fpc.resume_pending, 1, __ATOMIC_SEQ_CST);
+    qtee_fpc_wake_waiters();
+}
+
+void qtee_fpc_set_s0ix(BOOLEAN in_s0ix) {
+    fpc_ensure_wake_ev();
+    __atomic_store_n(&g_fpc.in_s0ix, in_s0ix ? 1 : 0, __ATOMIC_SEQ_CST);
+    qtee_fpc_wake_waiters();
 }
 
 void qtee_fpc_set_display_off(BOOLEAN disp_off) {
+    fpc_ensure_wake_ev();
     if (disp_off) {
         __atomic_store_n(&g_fpc.disp_off, 1, __ATOMIC_SEQ_CST);
     } else {
         __atomic_store_n(&g_fpc.disp_off, 0, __ATOMIC_SEQ_CST);
         __atomic_store_n(&g_fpc.ldob9_refresh_pending, 1, __ATOMIC_SEQ_CST);
+        qtee_fpc_wake_waiters();
     }
 }
 
@@ -1432,8 +1456,9 @@ static int wait_gpio_irq_high(volatile uint8_t *tlmm_va, volatile LONG *cancel_f
     while (elapsed < timeout_ms) {
         if ((cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)) || (irp_cancel && *irp_cancel)) return -7;
         if (__atomic_load_n(&g_fpc.resume_pending, __ATOMIC_ACQUIRE) != 0) return FPC_RC_RESUMED;
+        if (__atomic_load_n(&g_fpc.in_s0ix, __ATOMIC_ACQUIRE) != 0) return -112;
         if (tlmm_va && sm8550_gpio_read(tlmm_va, SHENG_GPIO_FPC_IRQ)) return 0;
-        /* Adaptive polling: 50ms (20 Hz) during display-off standby to save power,
+        /* Adaptive polling: 50ms (20 Hz) during active display-off,
          * 5ms (200 Hz) while awake so finger touch is captured immediately at peak contact quality. */
         uint32_t step = (__atomic_load_n(&g_fpc.disp_off, __ATOMIC_ACQUIRE) != 0) ? 50U : 5U;
         ws_sleep_ms(step);
@@ -1594,6 +1619,25 @@ restart_capture:
     for (;;) {
         if ((cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)) || (irp_cancel && *irp_cancel)) { rc = -7; break; }
         if (!g_fpc.ready) { rc = -5; break; }
+        if (__atomic_load_n(&g_fpc.in_s0ix, __ATOMIC_ACQUIRE) != 0) {
+            /* Modern Standby S0ix: park capture loop without 50ms GPIO polling or 30s QTEE SMCs.
+             * Woken immediately on LPE exit / display-on / cancel / reset via standby_wake_ev. */
+            fpc_ensure_wake_ev();
+            fpc_unlock();
+            while (__atomic_load_n(&g_fpc.in_s0ix, __ATOMIC_ACQUIRE) != 0) {
+                if ((cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)) ||
+                    (irp_cancel && *irp_cancel)) {
+                    fpc_lock();
+                    rc = -7;
+                    goto capture_done;
+                }
+                LARGE_INTEGER s0_to;
+                s0_to.QuadPart = -50000000LL; /* 5s safety check for synchronous irp->Cancel */
+                (void)KeWaitForSingleObject(&g_fpc.standby_wake_ev, Executive, KernelMode, FALSE, &s0_to);
+            }
+            fpc_lock();
+            continue;
+        }
         if (__atomic_load_n(&g_fpc.resume_pending, __ATOMIC_ACQUIRE) != 0) {
             goto restart_capture;
         }
@@ -1618,6 +1662,7 @@ restart_capture:
             __atomic_store_n(&g_fpc.resume_pending, 1, __ATOMIC_SEQ_CST);
             goto restart_capture;
         }
+        if (rc == -112) continue; /* Entered S0ix: park at top of loop without QTEE SMC */
         if (rc == -110) continue; /* Idle timeout with no finger: keep waiting silently */
         if (rc != 0) break;
 
@@ -1645,6 +1690,7 @@ restart_capture:
         fpc_log_kv("WinShengFpc: cap_exit rc=", rc, det);
         break;
     }
+capture_done:
     if (g_fpc.ready) {
         (void)fpc_sensor_cmd(FPC_SENSOR_DEEP_SLEEP, NULL);
     }

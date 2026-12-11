@@ -92,8 +92,10 @@ static NTSTATUS fpc_lpe_callback(const void *SettingGuid, PVOID Value, ULONG Val
     ULONG entering = *(const ULONG *)Value;
     if (entering) {
         __atomic_store_n(&ext->in_s0ix, 1, __ATOMIC_RELEASE);
+        qtee_fpc_set_s0ix(TRUE);
     } else {
         __atomic_store_n(&ext->in_s0ix, 0, __ATOMIC_RELEASE);
+        qtee_fpc_set_s0ix(FALSE);
         qtee_fpc_notify_resume();
     }
     return STATUS_SUCCESS;
@@ -186,6 +188,7 @@ static NTSTATUS dispatch_ioctl_inner(FPC_DEV_EXT *ext, PIRP irp) {
         }
         /* Cancel any in-flight capture and wait briefly for it to exit cleanly */
         __atomic_store_n(&ext->cancel_flag, 1, __ATOMIC_SEQ_CST);
+        qtee_fpc_wake_waiters();
         for (unsigned w = 0; w < 40U && __atomic_load_n(&ext->capture_in_flight, __ATOMIC_ACQUIRE) != 0; ++w) {
             ws_sleep_ms(5);
         }
@@ -533,6 +536,7 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
 
     if (minor == IRP_MN_STOP_DEVICE || minor == IRP_MN_SURPRISE_REMOVAL) {
         __atomic_store_n(&ext->cancel_flag, 1, __ATOMIC_SEQ_CST);
+        qtee_fpc_wake_waiters();
         if (ext->iface_registered) {
             (void)IoSetDeviceInterfaceState(&ext->iface_name, FALSE);
         }
@@ -543,6 +547,7 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
     if (minor == IRP_MN_REMOVE_DEVICE) {
         __atomic_store_n(&ext->removing, 1, __ATOMIC_SEQ_CST);
         __atomic_store_n(&ext->cancel_flag, 1, __ATOMIC_SEQ_CST);
+        qtee_fpc_wake_waiters();
         if (ext->iface_registered) {
             (void)IoSetDeviceInterfaceState(&ext->iface_name, FALSE);
         }

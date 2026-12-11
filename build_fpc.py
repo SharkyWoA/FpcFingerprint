@@ -81,6 +81,7 @@ def main() -> int:
         "ZwCreateFile", "ZwReadFile", "ZwWriteFile", "ZwFlushBuffersFile",
         "ZwDeviceIoControlFile", "ZwClose", "ZwQueryInformationFile", "ZwSetInformationFile",
         "KeDelayExecutionThread", "KeStallExecutionProcessor", "KeQueryPerformanceCounter",
+        "KeInitializeEvent", "KeSetEvent", "KeWaitForSingleObject",
         "IoCreateDevice", "IoDeleteDevice", "IoAttachDeviceToDeviceStack", "IoDetachDevice",
         "IoForwardIrpSynchronously", "IofCallDriver", "IofCompleteRequest",
         "IoRegisterDeviceInterface", "IoSetDeviceInterfaceState",
