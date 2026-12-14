@@ -91,7 +91,8 @@ static NTSTATUS fpc_disp_callback(const void *SettingGuid, PVOID Value, ULONG Va
             qtee_fpc_set_display_off(TRUE);
         }
     } else {
-        if (__atomic_exchange_n(&ext->disp_off, 0, __ATOMIC_SEQ_CST) != 0) {
+        if (__atomic_exchange_n(&ext->disp_off, 0, __ATOMIC_SEQ_CST) != 0 ||
+            __atomic_exchange_n(&ext->in_s0ix, 0, __ATOMIC_SEQ_CST) != 0) {
             __atomic_store_n(&ext->in_s0ix, 0, __ATOMIC_RELEASE);
             qtee_fpc_set_s0ix(FALSE);
             qtee_fpc_set_display_off(FALSE);
@@ -615,7 +616,7 @@ static void driver_unload(PDRIVER_OBJECT drv) {
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path) {
     (void)reg_path;
-    qtee_fpc_log("=== WinShengFpc v1.0.47.0 DriverEntry (SM8550 FPC1553 WBDI) ===\r\n");
+    qtee_fpc_log("=== WinShengFpc v1.0.49.1 DriverEntry (SM8550 FPC1553 WBDI) ===\r\n");
     drv->DriverExtension->AddDevice = add_device;
     drv->DriverUnload = driver_unload;
     drv->MajorFunction[IRP_MJ_CREATE] = dispatch_create_close;

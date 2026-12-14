@@ -51,7 +51,7 @@ def verify_pe_arm64(path: Path, expect_subsystem: int) -> None:
     print(f"[OK] Verified ARM64 PE32+: {path.name} ({len(data):,} bytes, subsystem={subsystem})")
 
 
-DRIVER_VERSION = "1.0.47.0"
+DRIVER_VERSION = "1.0.49.1"
 
 
 def main() -> int:

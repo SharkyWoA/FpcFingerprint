@@ -1560,7 +1560,28 @@ int32_t qtee_fpc_capture_finger(volatile uint8_t *tlmm_va, volatile LONG *cancel
     fpc_lock();
     if (!qtee_fpc_ensure_ready_locked(tlmm_va)) { fpc_unlock(); return -5; }
 
+    int rc = -5;
+
 restart_capture:
+    if (__atomic_load_n(&g_fpc.in_s0ix, __ATOMIC_ACQUIRE) != 0) {
+        /* Modern Standby S0ix: park BEFORE wait_finger_lost_wet so screen-off never
+         * fails wait_finger_lost_wet with rc=-112 or hammers QTEE SMCs/GPIO polling. */
+        fpc_ensure_wake_ev();
+        fpc_unlock();
+        while (__atomic_load_n(&g_fpc.in_s0ix, __ATOMIC_ACQUIRE) != 0) {
+            if ((cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)) ||
+                (irp_cancel && *irp_cancel)) {
+                fpc_lock();
+                rc = -7;
+                goto capture_done;
+            }
+            LARGE_INTEGER s0_to;
+            s0_to.QuadPart = -50000000LL; /* 5s safety check for synchronous irp->Cancel */
+            (void)KeWaitForSingleObject(&g_fpc.standby_wake_ev, Executive, KernelMode, FALSE, &s0_to);
+        }
+        fpc_lock();
+        if (!g_fpc.ready) { rc = -5; goto capture_done; }
+    }
     if (__atomic_exchange_n(&g_fpc.resume_pending, 0, __ATOMIC_SEQ_CST) != 0) {
         __atomic_store_n(&g_fpc.ldob9_refresh_pending, 0, __ATOMIC_SEQ_CST);
         if (!fpc_recover_after_resume_locked(tlmm_va)) {
@@ -1584,6 +1605,9 @@ restart_capture:
                 fpc_unlock();
                 return -7;
             }
+            if (__atomic_load_n(&g_fpc.in_s0ix, __ATOMIC_ACQUIRE) != 0) {
+                goto restart_capture;
+            }
             int lrc = wait_finger_lost_wet(tlmm_va, cancel_flag, irp_cancel, timeout_ms, strict_lift, FALSE);
             if (lrc == 0) break;
             if (lrc == -7) {
@@ -1592,6 +1616,10 @@ restart_capture:
                 return -7;
             }
             if (!g_fpc.ready) { fpc_unlock(); return -5; }
+            if (lrc == -112) {
+                /* Entered display-off / Modern Standby: park cleanly at restart_capture until wake. */
+                goto restart_capture;
+            }
             if (lrc == FPC_RC_RESUMED) {
                 __atomic_store_n(&g_fpc.resume_pending, 0, __ATOMIC_SEQ_CST);
                 if (!fpc_recover_after_resume_locked(tlmm_va)) { fpc_unlock(); return -5; }
@@ -1614,29 +1642,13 @@ restart_capture:
         }
     }
 
-    int rc = -5;
+    rc = -5;
     unsigned hw_errs = 0;
     for (;;) {
         if ((cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)) || (irp_cancel && *irp_cancel)) { rc = -7; break; }
         if (!g_fpc.ready) { rc = -5; break; }
         if (__atomic_load_n(&g_fpc.in_s0ix, __ATOMIC_ACQUIRE) != 0) {
-            /* Modern Standby S0ix: park capture loop without 50ms GPIO polling or 30s QTEE SMCs.
-             * Woken immediately on LPE exit / display-on / cancel / reset via standby_wake_ev. */
-            fpc_ensure_wake_ev();
-            fpc_unlock();
-            while (__atomic_load_n(&g_fpc.in_s0ix, __ATOMIC_ACQUIRE) != 0) {
-                if ((cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)) ||
-                    (irp_cancel && *irp_cancel)) {
-                    fpc_lock();
-                    rc = -7;
-                    goto capture_done;
-                }
-                LARGE_INTEGER s0_to;
-                s0_to.QuadPart = -50000000LL; /* 5s safety check for synchronous irp->Cancel */
-                (void)KeWaitForSingleObject(&g_fpc.standby_wake_ev, Executive, KernelMode, FALSE, &s0_to);
-            }
-            fpc_lock();
-            continue;
+            goto restart_capture;
         }
         if (__atomic_load_n(&g_fpc.resume_pending, __ATOMIC_ACQUIRE) != 0) {
             goto restart_capture;
