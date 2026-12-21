@@ -9,7 +9,7 @@
  */
 #include "win_nt_min.h"
 #include "win_file_log.h"
-#include "sm8550_tlmm.h"
+#include "sm8550_mmio.h"
 #include "QcomTeeWire.h"
 #include "QcomRpmh.h"
 #include "QteeFpc.h"
@@ -174,7 +174,6 @@ typedef struct _FPC_STATE {
     volatile LONG disp_off;
     volatile LONG in_s0ix;
     volatile LONG ldob9_refresh_pending;
-    volatile LONG wake_ev_inited;
     KEVENT        standby_wake_ev;
     BOOLEAN       ready;
     BOOLEAN       shm_probed;
@@ -222,9 +221,15 @@ static void fpc_unlock(void) {
     __sync_lock_release(&g_fpc.busy);
 }
 
-/* Safe capped diagnostic logger (PASSIVE_LEVEL only, protected System32\drivers dir, 64 KiB cap). */
+static BOOLEAN fpc_log_allowed(void) {
+    return !__atomic_load_n(&g_fpc.in_s0ix, __ATOMIC_ACQUIRE) &&
+           !__atomic_load_n(&g_fpc.disp_off, __ATOMIC_ACQUIRE);
+}
+
+/* A display transition can occur during a blocking open or size query.
+ * Recheck before truncating or appending, without blocking the callback. */
 void qtee_fpc_log(const char *msg) {
-    if (!msg) return;
+    if (!msg || !fpc_log_allowed()) return;
     ULONG len = (ULONG)ws_strlen(msg);
     if (len == 0) return;
 
@@ -242,9 +247,11 @@ void qtee_fpc_log(const char *msg) {
 
     FILE_STANDARD_INFORMATION fsi;
     memset(&fsi, 0, sizeof(fsi));
-    if (NT_SUCCESS(ZwQueryInformationFile(h, &iosb, &fsi, sizeof(fsi), FileStandardInformation)) &&
+    if (fpc_log_allowed() &&
+        NT_SUCCESS(ZwQueryInformationFile(h, &iosb, &fsi, sizeof(fsi), FileStandardInformation)) &&
         fsi.EndOfFile.QuadPart >= (LONGLONG)FPC_LOG_MAX_BYTES) {
         ZwClose(h);
+        if (!fpc_log_allowed()) return;
         h = NULL;
         st = ZwCreateFile(
             &h, GENERIC_WRITE | SYNCHRONIZE, &oa, &iosb, NULL,
@@ -253,11 +260,14 @@ void qtee_fpc_log(const char *msg) {
         if (!NT_SUCCESS(st) || !h) return;
     }
 
-    (void)ZwWriteFile(h, NULL, NULL, NULL, &iosb, (PVOID)msg, len, NULL, NULL);
+    if (fpc_log_allowed()) {
+        (void)ZwWriteFile(h, NULL, NULL, NULL, &iosb, (PVOID)msg, len, NULL, NULL);
+    }
     ZwClose(h);
 }
 
 void qtee_fpc_log_kv(const char *prefix, int64_t v1, uint64_t v2) {
+    if (!fpc_log_allowed()) return;
     char line[192];
     size_t pos = 0;
     ws_append_str(line, sizeof(line), &pos, prefix);
@@ -269,7 +279,7 @@ void qtee_fpc_log_kv(const char *prefix, int64_t v1, uint64_t v2) {
 }
 
 static void fpc_log(const char *msg) {
-    qtee_fpc_log(msg);
+    if (fpc_log_allowed()) qtee_fpc_log(msg);
 }
 
 static void fpc_log_kv(const char *prefix, int64_t v1, uint64_t v2) {
@@ -1187,37 +1197,27 @@ static BOOLEAN fpc_enable_ldob9(void) {
     return ok;
 }
 
-static int fpc_power_and_reset(volatile uint8_t *tlmm_va) {
-    if (tlmm_va) {
-        sm8550_gpio_cfg(tlmm_va, SHENG_GPIO_FPC_IRQ, 0U, 0U, TLMM_PULL_DOWN, FALSE);
-        sm8550_gpio_cfg(tlmm_va, SHENG_GPIO_FPC_RESET, 0U, 0U, TLMM_PULL_NONE, TRUE);
-        sm8550_gpio_write(tlmm_va, SHENG_GPIO_FPC_RESET, FALSE);
-    }
+static int fpc_power_and_reset(FPC_DEV_EXT *ext) {
+    if (!fpc_set_reset(ext, TRUE, FALSE)) return -5;
     (void)fpc_enable_ldob9();
     ws_sleep_ms(10);
-    if (tlmm_va) {
-        sm8550_gpio_write(tlmm_va, SHENG_GPIO_FPC_RESET, TRUE);
-        ws_sleep_ms(1);
-        sm8550_gpio_write(tlmm_va, SHENG_GPIO_FPC_RESET, FALSE);
-        ws_sleep_ms(6);
-        sm8550_gpio_write(tlmm_va, SHENG_GPIO_FPC_RESET, TRUE);
-        ws_sleep_ms(6);
-        BOOLEAN irq_val = sm8550_gpio_read(tlmm_va, SHENG_GPIO_FPC_IRQ);
-        fpc_log_kv("WinShengFpc: IRQ after ldob9+reset=", irq_val ? 1 : 0, 0);
-    }
+    if (!fpc_set_reset(ext, FALSE, TRUE)) return -5;
+    ws_sleep_ms(1);
+    if (!fpc_set_reset(ext, FALSE, FALSE)) return -5;
+    ws_sleep_ms(6);
+    if (!fpc_set_reset(ext, FALSE, TRUE)) return -5;
+    ws_sleep_ms(6);
+    fpc_log_kv("WinShengFpc: IRQ after ldob9+reset=", fpc_read_irq(ext), 0);
     int s_rc = fpc_sensor_cmd(FPC_SENSOR_INIT, NULL);
     fpc_log_kv("WinShengFpc: sensor_init rc=", s_rc, 0);
-    if (tlmm_va) {
-        BOOLEAN irq_after_init = sm8550_gpio_read(tlmm_va, SHENG_GPIO_FPC_IRQ);
-        fpc_log_kv("WinShengFpc: IRQ after sensor_init=", irq_after_init ? 1 : 0, 0);
-    }
+    fpc_log_kv("WinShengFpc: IRQ after sensor_init=", fpc_read_irq(ext), 0);
     (void)fpc_sensor_cmd(FPC_SENSOR_DEEP_SLEEP, NULL);
     return s_rc;
 }
 
 static int32_t qtee_fpc_bio_init_locked(void);
 
-static BOOLEAN qtee_fpc_ensure_ready_locked(volatile uint8_t *tlmm_va) {
+static BOOLEAN qtee_fpc_ensure_ready_locked(FPC_DEV_EXT *ext) {
     if (g_fpc.ready) return TRUE;
 
     fpc_log("WinShengFpc: qtee_fpc_ensure_ready start\r\n");
@@ -1321,7 +1321,7 @@ static BOOLEAN qtee_fpc_ensure_ready_locked(volatile uint8_t *tlmm_va) {
     }
 
     /* Power on ldob9 (vreg_l9b_3p3 = 3.3V) and run fpc1553_hw_reset sequence */
-    int s_rc = fpc_power_and_reset(tlmm_va);
+    int s_rc = fpc_power_and_reset(ext);
     if (s_rc != 0) {
         fpc_log_kv("WinShengFpc: sensor_init failed during ensure_ready rc=", s_rc, 0);
         return FALSE;
@@ -1337,23 +1337,20 @@ static BOOLEAN qtee_fpc_ensure_ready_locked(volatile uint8_t *tlmm_va) {
     return TRUE;
 }
 
-BOOLEAN qtee_fpc_ensure_ready(volatile uint8_t *tlmm_va) {
+BOOLEAN qtee_fpc_ensure_ready(FPC_DEV_EXT *ext) {
     fpc_lock();
-    BOOLEAN ok = qtee_fpc_ensure_ready_locked(tlmm_va);
+    BOOLEAN ok = qtee_fpc_ensure_ready_locked(ext);
     fpc_unlock();
     return ok;
 }
 
-static void fpc_ensure_wake_ev(void) {
-    if (__atomic_exchange_n(&g_fpc.wake_ev_inited, 1, __ATOMIC_ACQ_REL) == 0) {
-        KeInitializeEvent(&g_fpc.standby_wake_ev, SynchronizationEvent, FALSE);
-    }
+/* Initialize before registering any callbacks or exposing the device. */
+void qtee_fpc_init_wake_event(void) {
+    KeInitializeEvent(&g_fpc.standby_wake_ev, SynchronizationEvent, FALSE);
 }
 
 void qtee_fpc_wake_waiters(void) {
-    if (__atomic_load_n(&g_fpc.wake_ev_inited, __ATOMIC_ACQUIRE) != 0) {
-        KeSetEvent(&g_fpc.standby_wake_ev, IO_NO_INCREMENT, FALSE);
-    }
+    KeSetEvent(&g_fpc.standby_wake_ev, IO_NO_INCREMENT, FALSE);
 }
 
 void qtee_fpc_notify_resume(void) {
@@ -1362,13 +1359,11 @@ void qtee_fpc_notify_resume(void) {
 }
 
 void qtee_fpc_set_s0ix(BOOLEAN in_s0ix) {
-    fpc_ensure_wake_ev();
     __atomic_store_n(&g_fpc.in_s0ix, in_s0ix ? 1 : 0, __ATOMIC_SEQ_CST);
     qtee_fpc_wake_waiters();
 }
 
 void qtee_fpc_set_display_off(BOOLEAN disp_off) {
-    fpc_ensure_wake_ev();
     if (disp_off) {
         __atomic_store_n(&g_fpc.disp_off, 1, __ATOMIC_SEQ_CST);
     } else {
@@ -1403,26 +1398,28 @@ void qtee_fpc_shutdown(void) {
     fpc_lock();
     qtee_fpc_reset_session_locked();
     __atomic_store_n(&g_fpc.resume_pending, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_fpc.in_s0ix, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fpc.disp_off, 0, __ATOMIC_RELEASE);
     fpc_unlock();
 }
 
-static BOOLEAN fpc_recover_after_resume_locked(volatile uint8_t *tlmm_va) {
+static BOOLEAN fpc_recover_after_resume_locked(FPC_DEV_EXT *ext) {
     fpc_log("WinShengFpc: resume recovery start (ldob9 + reset + QTEE check)\r\n");
-    int prc = fpc_power_and_reset(tlmm_va);
+    int prc = fpc_power_and_reset(ext);
     if (prc == 0) {
         fpc_log("WinShengFpc: resume recovery OK (sensor re-armed)\r\n");
         return TRUE;
     }
     fpc_log_kv("WinShengFpc: resume sensor_init failed -> full QTEE reconnect rc=", prc, g_fpc.last_qres);
     qtee_fpc_reset_session_locked();
-    BOOLEAN ok = qtee_fpc_ensure_ready_locked(tlmm_va);
+    BOOLEAN ok = qtee_fpc_ensure_ready_locked(ext);
     fpc_log_kv("WinShengFpc: resume QTEE reconnect ok=", ok ? 1 : 0, 0);
     return ok;
 }
 
-int32_t qtee_fpc_sensor_init(volatile uint8_t *tlmm_va) {
+int32_t qtee_fpc_sensor_init(FPC_DEV_EXT *ext) {
     fpc_lock();
-    if (!qtee_fpc_ensure_ready_locked(tlmm_va)) { fpc_unlock(); return -5; }
+    if (!qtee_fpc_ensure_ready_locked(ext)) { fpc_unlock(); return -5; }
     int rc = fpc_sensor_cmd(FPC_SENSOR_INIT, NULL);
     (void)fpc_sensor_cmd(FPC_SENSOR_DEEP_SLEEP, NULL);
     fpc_unlock();
@@ -1439,13 +1436,14 @@ int32_t qtee_fpc_sensor_deep_sleep(void) {
 
 #define FPC_RC_RESUMED (-111)
 
-static int wait_gpio_irq_high(volatile uint8_t *tlmm_va, volatile LONG *cancel_flag,
+static int wait_gpio_irq_high(FPC_DEV_EXT *ext, volatile LONG *cancel_flag,
                               volatile const BOOLEAN *irp_cancel, uint32_t timeout_ms) {
     /* Brief microsecond check (up to 200us) catches immediate IRQ right after FINGER_LOST_SETUP */
     for (unsigned fast = 0; fast < 4U; ++fast) {
         if ((cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)) || (irp_cancel && *irp_cancel)) return -7;
         if (__atomic_load_n(&g_fpc.resume_pending, __ATOMIC_ACQUIRE) != 0) return FPC_RC_RESUMED;
-        if (tlmm_va && sm8550_gpio_read(tlmm_va, SHENG_GPIO_FPC_IRQ)) return 0;
+        if (__atomic_load_n(&g_fpc.in_s0ix, __ATOMIC_ACQUIRE) != 0) return -112;
+        if (fpc_read_irq(ext)) return 0;
         KeStallExecutionProcessor(50U);
     }
 
@@ -1457,7 +1455,7 @@ static int wait_gpio_irq_high(volatile uint8_t *tlmm_va, volatile LONG *cancel_f
         if ((cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)) || (irp_cancel && *irp_cancel)) return -7;
         if (__atomic_load_n(&g_fpc.resume_pending, __ATOMIC_ACQUIRE) != 0) return FPC_RC_RESUMED;
         if (__atomic_load_n(&g_fpc.in_s0ix, __ATOMIC_ACQUIRE) != 0) return -112;
-        if (tlmm_va && sm8550_gpio_read(tlmm_va, SHENG_GPIO_FPC_IRQ)) return 0;
+        if (fpc_read_irq(ext)) return 0;
         /* Adaptive polling: 50ms (20 Hz) during active display-off,
          * 5ms (200 Hz) while awake so finger touch is captured immediately at peak contact quality. */
         uint32_t step = (__atomic_load_n(&g_fpc.disp_off, __ATOMIC_ACQUIRE) != 0) ? 50U : 5U;
@@ -1478,17 +1476,17 @@ static int wait_gpio_irq_high(volatile uint8_t *tlmm_va, volatile LONG *cancel_f
 }
 
 /* Release fpc_lock while sleeping for GPIO IRQ so RESET / GET_SENSOR_STATUS / shutdown never deadlock. */
-static int wait_gpio_irq_high_unlocking(volatile uint8_t *tlmm_va, volatile LONG *cancel_flag,
+static int wait_gpio_irq_high_unlocking(FPC_DEV_EXT *ext, volatile LONG *cancel_flag,
                                         volatile const BOOLEAN *irp_cancel, uint32_t timeout_ms) {
     fpc_unlock();
-    int rc = wait_gpio_irq_high(tlmm_va, cancel_flag, irp_cancel, timeout_ms);
+    int rc = wait_gpio_irq_high(ext, cancel_flag, irp_cancel, timeout_ms);
     fpc_lock();
     if ((cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)) || (irp_cancel && *irp_cancel)) return -7;
     if (!g_fpc.ready) return -5;
     return rc;
 }
 
-static int wait_finger_lost_wet(volatile uint8_t *tlmm_va, volatile LONG *cancel_flag,
+static int wait_finger_lost_wet(FPC_DEV_EXT *ext, volatile LONG *cancel_flag,
                                 volatile const BOOLEAN *irp_cancel, uint32_t timeout_ms,
                                 BOOLEAN strict_zero, BOOLEAN verbose) {
     for (unsigned iter = 0; iter < 32U; ++iter) {
@@ -1499,11 +1497,11 @@ static int wait_finger_lost_wet(volatile uint8_t *tlmm_va, volatile LONG *cancel
         int rc = fpc_sensor_cmd(FPC_SENSOR_FINGER_LOST_SETUP, NULL);
         if (verbose && iter == 0) {
             fpc_log_kv("WinShengFpc: cap lost_setup rc=", rc,
-                       tlmm_va ? (sm8550_gpio_read(tlmm_va, SHENG_GPIO_FPC_IRQ) ? 1U : 0U) : 0xFFU);
+                       fpc_read_irq(ext));
         }
         if (rc != 0) return rc;
 
-        rc = wait_gpio_irq_high_unlocking(tlmm_va, cancel_flag, irp_cancel, timeout_ms);
+        rc = wait_gpio_irq_high_unlocking(ext, cancel_flag, irp_cancel, timeout_ms);
         if (rc != 0) {
             if (verbose) fpc_log_kv("WinShengFpc: cap lost_wait_irq rc=", rc, 0);
             return rc;
@@ -1551,14 +1549,14 @@ static int fpc_sensor_capture_locked(BOOLEAN wait_for_finger, uint32_t *detail_o
     return rc;
 }
 
-int32_t qtee_fpc_capture_finger(volatile uint8_t *tlmm_va, volatile LONG *cancel_flag,
+int32_t qtee_fpc_capture_finger(FPC_DEV_EXT *ext, volatile LONG *cancel_flag,
                                 volatile const BOOLEAN *irp_cancel,
                                 BOOLEAN wait_finger_lost_first,
                                 BOOLEAN strict_lift,
                                 uint32_t timeout_ms, uint32_t *capture_detail) {
     if (capture_detail) *capture_detail = 0;
     fpc_lock();
-    if (!qtee_fpc_ensure_ready_locked(tlmm_va)) { fpc_unlock(); return -5; }
+    if (!qtee_fpc_ensure_ready_locked(ext)) { fpc_unlock(); return -5; }
 
     int rc = -5;
 
@@ -1566,7 +1564,6 @@ restart_capture:
     if (__atomic_load_n(&g_fpc.in_s0ix, __ATOMIC_ACQUIRE) != 0) {
         /* Modern Standby S0ix: park BEFORE wait_finger_lost_wet so screen-off never
          * fails wait_finger_lost_wet with rc=-112 or hammers QTEE SMCs/GPIO polling. */
-        fpc_ensure_wake_ev();
         fpc_unlock();
         while (__atomic_load_n(&g_fpc.in_s0ix, __ATOMIC_ACQUIRE) != 0) {
             if ((cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)) ||
@@ -1584,7 +1581,7 @@ restart_capture:
     }
     if (__atomic_exchange_n(&g_fpc.resume_pending, 0, __ATOMIC_SEQ_CST) != 0) {
         __atomic_store_n(&g_fpc.ldob9_refresh_pending, 0, __ATOMIC_SEQ_CST);
-        if (!fpc_recover_after_resume_locked(tlmm_va)) {
+        if (!fpc_recover_after_resume_locked(ext)) {
             fpc_unlock();
             return -5;
         }
@@ -1608,7 +1605,7 @@ restart_capture:
             if (__atomic_load_n(&g_fpc.in_s0ix, __ATOMIC_ACQUIRE) != 0) {
                 goto restart_capture;
             }
-            int lrc = wait_finger_lost_wet(tlmm_va, cancel_flag, irp_cancel, timeout_ms, strict_lift, FALSE);
+            int lrc = wait_finger_lost_wet(ext, cancel_flag, irp_cancel, timeout_ms, strict_lift, FALSE);
             if (lrc == 0) break;
             if (lrc == -7) {
                 if (g_fpc.ready) (void)fpc_sensor_cmd(FPC_SENSOR_DEEP_SLEEP, NULL);
@@ -1622,17 +1619,17 @@ restart_capture:
             }
             if (lrc == FPC_RC_RESUMED) {
                 __atomic_store_n(&g_fpc.resume_pending, 0, __ATOMIC_SEQ_CST);
-                if (!fpc_recover_after_resume_locked(tlmm_va)) { fpc_unlock(); return -5; }
+                if (!fpc_recover_after_resume_locked(ext)) { fpc_unlock(); return -5; }
                 lost_errs = 0;
                 continue;
             }
             if (lrc == -110) continue; /* Finger still resting on sensor: keep waiting for lift */
             fpc_log_kv("WinShengFpc: cap lost_wet err, full ldob9+reset rc=", lrc, lost_errs);
-            int prc = fpc_power_and_reset(tlmm_va);
+            int prc = fpc_power_and_reset(ext);
             if (prc != 0) {
                 fpc_log_kv("WinShengFpc: QTEE session dead during lost_wet, reconnecting prc=", prc, g_fpc.last_qres);
                 qtee_fpc_reset_session_locked();
-                if (!qtee_fpc_ensure_ready_locked(tlmm_va)) {
+                if (!qtee_fpc_ensure_ready_locked(ext)) {
                     fpc_unlock();
                     return -5;
                 }
@@ -1656,18 +1653,18 @@ restart_capture:
         rc = fpc_sensor_cmd(FPC_SENSOR_FINGER_DOWN_SETUP, NULL);
         if (rc != 0) {
             fpc_log_kv("WinShengFpc: cap down_setup err, full ldob9+reset rc=", rc, hw_errs);
-            int prc = fpc_power_and_reset(tlmm_va);
+            int prc = fpc_power_and_reset(ext);
             if (prc != 0) {
                 fpc_log_kv("WinShengFpc: QTEE session dead during down_setup, reconnecting prc=", prc, g_fpc.last_qres);
                 qtee_fpc_reset_session_locked();
-                if (!qtee_fpc_ensure_ready_locked(tlmm_va)) { rc = -5; break; }
+                if (!qtee_fpc_ensure_ready_locked(ext)) { rc = -5; break; }
             }
             ws_sleep_ms(30);
             if (++hw_errs >= 5U) break;
             goto restart_capture;
         }
 
-        rc = wait_gpio_irq_high_unlocking(tlmm_va, cancel_flag, irp_cancel, timeout_ms);
+        rc = wait_gpio_irq_high_unlocking(ext, cancel_flag, irp_cancel, timeout_ms);
         if (rc == -7) break;
         if (!g_fpc.ready) { rc = -5; break; }
         if (rc == FPC_RC_RESUMED) {
@@ -1695,7 +1692,7 @@ restart_capture:
         if (rc == 1) continue; /* TA requests immediate retry */
         if (rc == 3) {
             /* Partial/false trigger: recalibrate no-finger baseline and wait silently (never bounce UI) */
-            (void)wait_finger_lost_wet(tlmm_va, cancel_flag, irp_cancel, 2000U, FALSE, FALSE);
+            (void)wait_finger_lost_wet(ext, cancel_flag, irp_cancel, 2000U, FALSE, FALSE);
             ws_sleep_ms(20);
             continue;
         }

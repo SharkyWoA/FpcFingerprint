@@ -10,22 +10,31 @@
 #include <stddef.h>
 #include "win_nt_min.h"
 
+/* Keep TLMM accesses inside the device power/PnP lock. */
+typedef struct _FPC_DEV_EXT FPC_DEV_EXT;
+BOOLEAN fpc_read_irq(FPC_DEV_EXT *ext);
+BOOLEAN fpc_set_reset(FPC_DEV_EXT *ext, BOOLEAN configure, BOOLEAN high);
+void    qtee_fpc_init_wake_event(void);
+
 /* Safe capped diagnostic logging (PASSIVE_LEVEL only, protected drivers dir) */
 void    qtee_fpc_log(const char *msg);
 void    qtee_fpc_log_kv(const char *prefix, int64_t val, uint64_t aux);
 
 /* Initialize QTEE session (SMCInvoke, SHMBridge, RPMB listener, fpcsheng TA, keymaster64). */
-BOOLEAN qtee_fpc_ensure_ready(volatile uint8_t *tlmm_va);
+BOOLEAN qtee_fpc_ensure_ready(FPC_DEV_EXT *ext);
 void    qtee_fpc_notify_resume(void);
 void    qtee_fpc_set_display_off(BOOLEAN disp_off);
 void    qtee_fpc_set_s0ix(BOOLEAN in_s0ix);
 void    qtee_fpc_wake_waiters(void);
 void    qtee_fpc_shutdown(void);
 
+/* Shared wake-on-touch IPC contract (also included by QcomPower/ShengKeys.c). */
+#include "WinShengFpcWakeIpc.h"
+
 /* Sensor operations */
-int32_t qtee_fpc_sensor_init(volatile uint8_t *tlmm_va);
+int32_t qtee_fpc_sensor_init(FPC_DEV_EXT *ext);
 int32_t qtee_fpc_sensor_deep_sleep(void);
-int32_t qtee_fpc_capture_finger(volatile uint8_t *tlmm_va, volatile LONG *cancel_flag,
+int32_t qtee_fpc_capture_finger(FPC_DEV_EXT *ext, volatile LONG *cancel_flag,
                                 volatile const BOOLEAN *irp_cancel,
                                 BOOLEAN wait_finger_lost_first,
                                 BOOLEAN strict_lift,
