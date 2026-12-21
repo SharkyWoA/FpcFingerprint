@@ -18,6 +18,12 @@ static BOOLEAN mock_read(volatile void *base, uint32_t pin) {
 static FPC_DEV_EXT ex;
 static int tick, scenario, phase, interrupt_stage, fail_ref, object;
 static int contact_case, display_resume, power_starts, forwards;
+enum stale_test {
+    STALE_HELD, STALE_RELEASE, STALE_GLITCH, STALE_BUSY, STALE_FAILURE,
+    STALE_D3, STALE_ON, STALE_ENROLL, STALE_SERIAL, STALE_LATE, STALE_SLEEP, STALE_DURING_D3
+};
+static enum stale_test stale_case;
+static int rearm_calls;
 static ULONG arm_serial;
 static PIRP forwarded;
 static PKSTART_ROUTINE worker;
@@ -120,7 +126,7 @@ static void check_contact(void) {
     assert(fpc_begin_wake_capture(&ex, &epoch) && !fpc_begin_wake_capture(&ex, &epoch));
     assert(fpc_wake_capture_current(&ex, epoch, TRUE));
     if (!contact_case) {
-        assert(fpc_end_wake_capture(&ex, epoch) && !fpc_wake_contact_remaining_ms(&ex));
+        assert(fpc_end_wake_transaction(&ex, epoch) && !fpc_wake_contact_remaining_ms(&ex));
         assert(!fpc_begin_wake_capture(&ex, &epoch));
         return;
     }
@@ -136,7 +142,7 @@ static void check_contact(void) {
     assert(type == DevicePowerState ? ex.in_d3 : ex.in_sleep);
     assert(!power_starts && !forwards && (stack[1].Control & SL_PENDING_RETURNED));
     assert(!fpc_wake_capture_current(&ex, epoch, FALSE) && !fpc_read_irq(&ex));
-    assert(!fpc_end_wake_capture(&ex, epoch) && !ex.wake_capture && !ex.deferred_power[type]);
+    assert(!fpc_end_wake_transaction(&ex, epoch) && !ex.wake_transaction && !ex.deferred_power[type]);
     assert(!ex.forwarding_power && power_starts == 1 && forwards == 1 && forwarded == &irp);
     assert(stack[0].MinorFunction == IRP_MN_SET_POWER && !stack[0].Control);
     assert(stack[0].Parameters.Power.Type == type && stack[0].Parameters.Power.State == state);
@@ -145,6 +151,69 @@ void ExNotifyCallback(PVOID o, PVOID a, PVOID b) {
     assert(!locked && fpc_wake_monitor_allowed(&ex) && o == ex.wake_cb_obj && (ULONG_PTR)a == 1);
     notices++;
     if (scenario == 13) check_contact();
+    if (scenario == 14) {
+        assert((stale_case == STALE_RELEASE || stale_case == STALE_BUSY) && notices == 1);
+        assert(ex.wake_stats.cleared == 1 && phase == (stale_case == STALE_BUSY ? 16 : 8));
+    }
+}
+static IRP rearm_irp;
+static IO_STACK_LOCATION rearm_stack[3];
+int qtee_fpc_rearm_stale(FPC_DEV_EXT *e, ULONG epoch, ULONG serial) {
+    assert(scenario == 14 && !locked && e == &ex && ex.wake_transaction);
+    assert(gpio && armed && !e->enroll_active && serial == arm_serial);
+    assert(fpc_stale_rearm_current(e, epoch, serial));
+    assert(!fpc_stale_rearm_current(e, epoch + 1U, serial));
+    assert(!fpc_stale_rearm_current(e, epoch, serial + 1U));
+    assert(rearm_calls < 2 && tick == (rearm_calls ? 1200 : 400));
+    ++rearm_calls;
+    if (stale_case == STALE_BUSY && rearm_calls == 1) return -16;
+    if (stale_case == STALE_FAILURE) {
+        armed = FALSE;
+        return -5;
+    }
+    if (stale_case == STALE_DURING_D3) {
+        rearm_irp.Tail.CurrentStackLocation = &rearm_stack[1];
+        rearm_stack[1].MinorFunction = IRP_MN_SET_POWER;
+        rearm_stack[1].Parameters.Power.Type = DevicePowerState;
+        rearm_stack[1].Parameters.Power.State = PowerDeviceD3;
+        assert(dispatch_power(&dev, &rearm_irp) == STATUS_PENDING);
+        assert(ex.in_d3 && !power_starts && !forwards && !fpc_stale_rearm_current(e, epoch, serial));
+        return -16;
+    }
+    ++arm_serial;
+    return 0;
+}
+
+static void stale_poll(int ms) {
+    assert(!ex.wake_transaction);
+    int start = stale_case == STALE_BUSY ? 12 : 4;
+    if ((stale_case == STALE_RELEASE || stale_case == STALE_BUSY) && phase > start) {
+        int sample = phase - start;
+        if (sample <= 2) {
+            assert(ms == 100 && !ex.wake_stats.cleared);
+            gpio = FALSE;
+        } else if (sample <= 4) {
+            assert(ms == (sample == 3 ? 50 : 10) && ex.wake_stats.cleared == 1 && !notices);
+        } else {
+            assert(notices == 1);
+            ex.wake_stopping = TRUE;
+        }
+        return;
+    }
+    assert(!notices && ms == 100);
+    if (phase == 4) {
+        switch (stale_case) {
+        case STALE_D3: power(DevicePowerState, PowerDeviceD3, 0); break;
+        case STALE_SLEEP: power(SystemPowerState, 3, 0); break;
+        case STALE_ON: display(1); break;
+        case STALE_ENROLL: ex.enroll_active = TRUE; break;
+        case STALE_SERIAL: ++arm_serial; break;
+        case STALE_LATE: tick += 2100; break;
+        default: break;
+        }
+    }
+    if (stale_case == STALE_GLITCH && (phase == 5 || phase == 13)) gpio = FALSE;
+    if (phase == 40) ex.wake_stopping = TRUE;
 }
 static void transition(void) {
     switch (scenario) {
@@ -234,6 +303,8 @@ NTSTATUS KeWaitForSingleObject(PVOID o, ULONG r, UCHAR m, BOOLEAN a, PLARGE_INTE
     } else if (scenario == 13) {
         assert(phase <= 3 && !notices);
         if (phase == 2) ++arm_serial; /* Require two samples from the same arm. */
+    } else if (scenario == 14) {
+        stale_poll(ms);
     } else if (scenario) {
         if (phase > 2) {
             ex.wake_stopping = TRUE;
@@ -283,12 +354,12 @@ void qtee_fpc_set_display_off(BOOLEAN b) {}
 NTSTATUS PoCallDriver(PDEVICE_OBJECT d, PIRP i) {
     assert(!locked);
     ++forwards;
-    assert(!ex.wake_capture && forwards == power_starts);
+    assert(!ex.wake_transaction && forwards == power_starts);
     if (scenario == 13) assert(ex.forwarding_power);
     forwarded = i;
     return STATUS_PENDING;
 }
-void PoStartNextPowerIrp(PIRP i) { assert(!locked && !ex.wake_capture); ++power_starts; }
+void PoStartNextPowerIrp(PIRP i) { assert(!locked && !ex.wake_transaction); ++power_starts; }
 NTSTATUS IofCallDriver(PDEVICE_OBJECT d, PIRP i) {
     assert(!locked);
     return 0;
@@ -391,6 +462,38 @@ int main(void) {
     fpc_wake_monitor_thread(&ex);
     assert(ex.wake_stats.stale && ex.wake_stats.held && notices == 1);
     puts("PASS ignore pre-existing high until release");
+    scenario = 14;
+    for (stale_case = STALE_HELD; stale_case <= STALE_DURING_D3; ++stale_case) {
+        setup();
+        rearm_calls = 0;
+        ex.in_s0ix = FALSE;
+        gpio = TRUE;
+        display(0);
+        fpc_wake_monitor_thread(&ex);
+        assert(exited && ex.wake_stats.stale == 1 && !ex.wake_transaction);
+        assert(notices == (stale_case == STALE_RELEASE || stale_case == STALE_BUSY));
+        assert(ex.wake_stats.cleared == (ULONG)notices);
+        switch (stale_case) {
+        case STALE_HELD: case STALE_GLITCH:
+            assert(rearm_calls == 2 && ex.wake_stats.rearm == 2);
+            break;
+        case STALE_RELEASE: case STALE_BUSY:
+            assert(rearm_calls == (stale_case == STALE_BUSY ? 2 : 1) && ex.wake_stats.rearm == 1);
+            break;
+        case STALE_FAILURE:
+            assert(rearm_calls == 1 && !armed && ex.wake_stats.rearm_fail == 1);
+            break;
+        case STALE_DURING_D3:
+            assert(rearm_calls == 1 && power_starts == 1 && forwards == 1 && forwarded == &rearm_irp);
+            assert(!ex.forwarding_power && !ex.deferred_power[DevicePowerState]);
+            break;
+        default:
+            assert(!rearm_calls && !ex.wake_stats.rearm);
+            break;
+        }
+    }
+    puts("PASS bounded stale IRQ repair, stable low, fresh touch debounce, busy retry and TA failure");
+    puts("PASS stale repair blocked by power, display, enrollment, serial changes and late polling");
     setup();
     scenario = 11;
     armed = FALSE;

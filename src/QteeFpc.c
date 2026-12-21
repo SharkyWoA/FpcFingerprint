@@ -730,15 +730,14 @@ static void handle_callback(void) {
     }
 }
 
-static int qtee_invoke(uint32_t cxt, uint32_t op,
+/* Both callers must admit the request before starting the exchange.
+ * Once started it must finish any outstanding secure callbacks. */
+static int qtee_invoke_admitted(uint32_t cxt, uint32_t op,
                        const struct qtee_buf_desc *ib, unsigned nib,
                        const struct qtee_buf_desc *ob, unsigned nob, uint32_t *ob_sizes,
                        const uint32_t *io, unsigned nio,
                        uint32_t *oo, unsigned noo,
                        uint32_t *qres_out) {
-    /* Finish an outstanding secure callback exchange, but admit no new
-     * requests while parked. Teardown still has to release owned objects. */
-    if (op != QTEE_OP_RELEASE && !fpc_active()) return -112;
     const uint32_t used = qtee_pack_invoke(g_fpc.in_buf.va, FPC_INBUF_BYTES,
                                            cxt, op, ib, nib, ob, nob, io, nio, noo);
     if (!used) return -1;
@@ -776,6 +775,16 @@ static int qtee_invoke(uint32_t cxt, uint32_t op,
     return -5;
 }
 
+static int qtee_invoke(uint32_t cxt, uint32_t op,
+                       const struct qtee_buf_desc *ib, unsigned nib,
+                       const struct qtee_buf_desc *ob, unsigned nob, uint32_t *ob_sizes,
+                       const uint32_t *io, unsigned nio,
+                       uint32_t *oo, unsigned noo,
+                       uint32_t *qres_out) {
+    if (op != QTEE_OP_RELEASE && !fpc_active()) return -112;
+    return qtee_invoke_admitted(cxt, op, ib, nib, ob, nob, ob_sizes, io, nio, oo, noo, qres_out);
+}
+
 static int qsee_lookup(const char *name, uint32_t *app_out) {
     uint32_t nlen = 0;
     while (name[nlen]) ++nlen;
@@ -785,7 +794,13 @@ static int qsee_lookup(const char *name, uint32_t *app_out) {
     return qtee_invoke(g_fpc.app_loader, QTEE_LOADER_OP_LOOKUP, ib, 1, ob, 1, &ob_sz, NULL, 0, app_out, 1, &qres);
 }
 
-static int fpc_transfer_dma(FPC_DMA *dma, uint32_t mem_id, uint32_t shared_size) {
+typedef struct {
+    FPC_DEV_EXT *ext;
+    ULONG epoch, serial;
+} FPC_STALE_REARM;
+
+static int fpc_transfer_dma_locked(FPC_DMA *dma, uint32_t mem_id, uint32_t shared_size,
+                                   const FPC_STALE_REARM *rearm) {
     flush_range(dma->va, dma->size);
     uint8_t req[FPC_COMMAND_SIZE];
     uint8_t rsp[FPC_COMMAND_SIZE];
@@ -812,7 +827,27 @@ static int fpc_transfer_dma(FPC_DMA *dma, uint32_t mem_id, uint32_t shared_size)
     const uint32_t io[4] = { mem_id, QTEE_OBJ_NULL, QTEE_OBJ_NULL, QTEE_OBJ_NULL };
     uint32_t ob_sizes[2] = { 0, 0 };
     uint32_t qres = 0;
-    int rc = qtee_invoke(g_fpc.fpc_app, QTEE_COMPAT_OP_SEND_REQ, ib, 4, ob, 2, ob_sizes, io, 4, NULL, 0, &qres);
+    int rc;
+    if (rearm) {
+        /* Sole display-off command. Require the exact sensor packet in the
+         * pre-existing small buffer. Never permit capture or database I/O. */
+        uint32_t header[2];
+        if (dma != &g_fpc.small_buf || mem_id != FPC_SMALL_MEM_ID ||
+            shared_size != FPC_SMALL_SHARED_SIZE) return -112;
+        memcpy(header, dma->va, sizeof(header));
+        if (header[0] != FPC_ROUTE_SENSOR || header[1] != FPC_SENSOR_FINGER_DOWN_SETUP ||
+            __atomic_load_n(&g_fpc.suspended, __ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&g_fpc.in_s0ix, __ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&g_fpc.disp_off, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&g_fpc.resume_pending, __ATOMIC_ACQUIRE) ||
+            !fpc_stale_rearm_current(rearm->ext, rearm->epoch, rearm->serial)) return -112;
+        __atomic_store_n(&g_fpc.down_armed, 0, __ATOMIC_RELEASE);
+        rc = qtee_invoke_admitted(g_fpc.fpc_app, QTEE_COMPAT_OP_SEND_REQ, ib, 4, ob, 2, ob_sizes,
+                                  io, 4, NULL, 0, &qres);
+    } else {
+        rc = qtee_invoke(g_fpc.fpc_app, QTEE_COMPAT_OP_SEND_REQ, ib, 4, ob, 2, ob_sizes,
+                         io, 4, NULL, 0, &qres);
+    }
     flush_range(dma->va, dma->size);
     if (rc != 0 || ob_sizes[1] < 4U) {
         static uint32_t s_xfer_err_log = 0;
@@ -827,6 +862,10 @@ static int fpc_transfer_dma(FPC_DMA *dma, uint32_t mem_id, uint32_t shared_size)
     return status;
 }
 
+static int fpc_transfer_dma(FPC_DMA *dma, uint32_t mem_id, uint32_t shared_size) {
+    return fpc_transfer_dma_locked(dma, mem_id, shared_size, NULL);
+}
+
 static void fpc_pkt_init(void *buf, uint32_t route, uint32_t op) {
     memset(buf, 0, FPC_SMALL_SHARED_SIZE);
     memcpy((uint8_t *)buf + 0, &route, 4U);
@@ -838,13 +877,15 @@ static int fpc_small_cmd(uint32_t route, uint32_t op) {
     return fpc_transfer_dma(&g_fpc.small_buf, FPC_SMALL_MEM_ID, FPC_SMALL_SHARED_SIZE);
 }
 
-static int fpc_sensor_cmd(uint32_t op, uint32_t *detail) {
-    if (!fpc_active()) return -112;
-    __atomic_store_n(&g_fpc.down_armed, 0, __ATOMIC_RELEASE);
+static int fpc_sensor_cmd_locked(uint32_t op, uint32_t *detail, const FPC_STALE_REARM *rearm) {
+    if (!rearm) {
+        if (!fpc_active()) return -112;
+        __atomic_store_n(&g_fpc.down_armed, 0, __ATOMIC_RELEASE);
+    }
     fpc_pkt_init(g_fpc.small_buf.va, FPC_ROUTE_SENSOR, op);
     uint64_t ts = fpc_day_ms();
     memcpy((uint8_t *)g_fpc.small_buf.va + 8, &ts, 8U);
-    int st = fpc_transfer_dma(&g_fpc.small_buf, FPC_SMALL_MEM_ID, FPC_SMALL_SHARED_SIZE);
+    int st = fpc_transfer_dma_locked(&g_fpc.small_buf, FPC_SMALL_MEM_ID, FPC_SMALL_SHARED_SIZE, rearm);
     if (op == FPC_SENSOR_FINGER_DOWN_SETUP && st == 0) {
         __atomic_add_fetch(&g_fpc.arm_serial, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&g_fpc.down_armed, 1, __ATOMIC_RELEASE);
@@ -853,6 +894,25 @@ static int fpc_sensor_cmd(uint32_t op, uint32_t *detail) {
         memcpy(detail, (uint8_t *)g_fpc.small_buf.va + FPC_FIELD_U32_OFFSET, 4U);
     }
     return st;
+}
+
+static int fpc_sensor_cmd(uint32_t op, uint32_t *detail) {
+    return fpc_sensor_cmd_locked(op, detail, NULL);
+}
+
+/* Never wait on a parked WBF request or start a new session in standby.
+ * The worker owns a short D0/S0 transaction until this returns. */
+int qtee_fpc_rearm_stale(FPC_DEV_EXT *ext, ULONG epoch, ULONG serial) {
+    if (__sync_val_compare_and_swap(&g_fpc.busy, 0, 1) != 0) return -16;
+    int rc = -112;
+    if (g_fpc.ready && g_fpc.fpc_app && g_fpc.small_buf.va &&
+        fpc_stale_rearm_current(ext, epoch, serial)) {
+        const FPC_STALE_REARM rearm = { ext, epoch, serial };
+        rc = fpc_sensor_cmd_locked(FPC_SENSOR_FINGER_DOWN_SETUP, NULL, &rearm);
+        if (rc && !qtee_fpc_wake_armed()) qtee_fpc_notify_resume();
+    }
+    fpc_unlock();
+    return rc;
 }
 
 /* ---- Keymaster64 + minimal CBOR Gatekeeper (zero-dependency) ---- */
@@ -1659,7 +1719,7 @@ static int fpc_capture_wake_locked(FPC_DEV_EXT *ext, volatile LONG *cancel_flag,
     }
     if (rc == 0 && fpc_wake_capture_current(ext, epoch, FALSE))
         (void)fpc_sensor_cmd(FPC_SENSOR_DEEP_SLEEP, NULL);
-    if (!fpc_end_wake_capture(ext, epoch) || fpc_capture_cancelled(cancel_flag, irp_cancel) ||
+    if (!fpc_end_wake_transaction(ext, epoch) || fpc_capture_cancelled(cancel_flag, irp_cancel) ||
         !fpc_active() || __atomic_load_n(&g_fpc.resume_pending, __ATOMIC_ACQUIRE)) {
         __atomic_store_n(&g_fpc.resume_pending, 1, __ATOMIC_RELEASE);
         return -7;

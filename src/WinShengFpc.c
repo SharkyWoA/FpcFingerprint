@@ -15,7 +15,7 @@
 #include "WinShengFpc.h"
 #include "QteeFpc.h"
 
-#define FPC_VERSION "1.0.50.3"
+#define FPC_VERSION "1.0.50.4"
 #define FPC_DRV_POOL 0x44504657U /* 'WFPD' */
 
 /* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} (0=all displays off / Modern Standby, 1=on, 2=dim) */
@@ -44,6 +44,7 @@ DLLIMPORT NTSTATUS NTAPI ZwWaitForSingleObject(HANDLE Handle, BOOLEAN Alertable,
 typedef struct {
     ULONG off, armed, blocked, d3, sleep, stale;
     ULONG polls, high, bounce, held, cooldown, notified, arm_fail;
+    ULONG rearm, cleared, rearm_fail, rearm_skip;
 } FPC_WAKE_STATS;
 
 struct _FPC_DEV_EXT {
@@ -71,10 +72,15 @@ struct _FPC_DEV_EXT {
     BOOLEAN           wake_stopping;
     BOOLEAN           wake_latched;
     ULONG             wake_epoch;
+    /* A high sampled at OFF is distinct from a touch already notified. */
+    ULONG             stale_epoch, stale_serial;
+    int64_t           stale_start;
+    UCHAR             stale_attempts;
+    BOOLEAN           stale_rearmed, stale_low;
     ULONG             contact_epoch;
     ULONG             contact_serial;
     int64_t           contact_deadline;
-    BOOLEAN           wake_capture;
+    BOOLEAN           wake_transaction;
     BOOLEAN           forwarding_power;
     PIRP              deferred_power[2]; /* one SET_POWER per type */
     FPC_WAKE_STATS    wake_stats;
@@ -158,6 +164,9 @@ static NTSTATUS fpc_disp_callback(const void *SettingGuid, PVOID Value, ULONG Va
         qtee_fpc_set_s0ix(off);
         qtee_fpc_set_display_off(off);
         ext->in_s0ix = off;
+        ext->stale_start = 0;
+        ext->stale_attempts = 0;
+        ext->stale_rearmed = ext->stale_low = FALSE;
         if (off) {
             ext->contact_deadline = 0;
             ++ext->wake_stats.off;
@@ -171,7 +180,15 @@ static NTSTATUS fpc_disp_callback(const void *SettingGuid, PVOID Value, ULONG Va
                  * finger-lost IRQ) must not turn the display straight back on.
                  * A real low here also releases a latch from the prior sleep. */
                 ext->wake_latched = sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_FPC_IRQ);
-                if (ext->wake_latched) ++ext->wake_stats.stale;
+                if (ext->wake_latched) {
+                    ++ext->wake_stats.stale;
+                    if (qtee_fpc_wake_armed() && !ext->enroll_active) {
+                        LARGE_INTEGER freq = { .QuadPart = 0 };
+                        ext->stale_epoch = ext->wake_epoch;
+                        ext->stale_serial = qtee_fpc_arm_serial();
+                        ext->stale_start = KeQueryPerformanceCounter(&freq).QuadPart;
+                    }
+                }
             }
         }
         KeSetEvent(&ext->wake_event, IO_NO_INCREMENT, FALSE);
@@ -214,9 +231,9 @@ ULONG fpc_wake_contact_remaining_ms(FPC_DEV_EXT *ext) {
 
 BOOLEAN fpc_begin_wake_capture(FPC_DEV_EXT *ext, ULONG *epoch) {
     KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->state_lock);
-    BOOLEAN take = !ext->wake_capture && fpc_contact_locked(ext);
+    BOOLEAN take = !ext->wake_transaction && fpc_contact_locked(ext);
     if (take) {
-        ext->wake_capture = TRUE;
+        ext->wake_transaction = TRUE;
         *epoch = ext->wake_epoch;
     }
     KeReleaseSpinLock(&ext->state_lock, irql);
@@ -225,23 +242,53 @@ BOOLEAN fpc_begin_wake_capture(FPC_DEV_EXT *ext, ULONG *epoch) {
 
 BOOLEAN fpc_wake_capture_current(FPC_DEV_EXT *ext, ULONG epoch, BOOLEAN require_contact) {
     KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->state_lock);
-    BOOLEAN valid = ext->wake_capture && epoch == ext->wake_epoch &&
+    BOOLEAN valid = ext->wake_transaction && epoch == ext->wake_epoch &&
                     !ext->in_s0ix && fpc_mmio_allowed(ext) &&
                     (!require_contact || fpc_contact_locked(ext));
     KeReleaseSpinLock(&ext->state_lock, irql);
     return valid;
 }
 
-/* Prepare finger detect while awake. Standby is GPIO-only. Do not
- * unmask the shared TLMM interrupt or leave raw edge status pending. */
+/* Normally GPIO-only. A latched detector at OFF can hide every future
+ * touch. Refresh that detector only during the initial D0/S0 interval. */
 #define STATUS_TIMEOUT ((NTSTATUS)0x00000102L)
 #define FPC_WAKE_POLL_MS       50U
 #define FPC_WAKE_DEBOUNCE_MS   10U
 #define FPC_WAKE_COOLDOWN_MS 3000U
 #define FPC_WAKE_RETRIES        3U
+#define FPC_STALE_FIRST_MS     400U
+#define FPC_STALE_RETRY_MS    1200U
+#define FPC_STALE_LIMIT_MS    2000U
+
+/* Caller holds state_lock. Never refresh an IRQ from a notified touch,
+ * an enrollment, another arm, or a previous D0/S0 interval. */
+static BOOLEAN fpc_stale_locked(FPC_DEV_EXT *ext, ULONG epoch, ULONG serial) {
+    return ext->stale_start && ext->stale_epoch == epoch && ext->wake_epoch == epoch &&
+           ext->wake_latched && !ext->contact_deadline && !ext->enroll_active &&
+           fpc_wake_monitor_allowed(ext) && qtee_fpc_wake_armed() &&
+           ext->stale_serial == serial && qtee_fpc_arm_serial() == serial;
+}
+
+static BOOLEAN fpc_stale_due_locked(FPC_DEV_EXT *ext, ULONG ms) {
+    LARGE_INTEGER freq = { .QuadPart = 0 };
+    int64_t ticks = KeQueryPerformanceCounter(&freq).QuadPart - ext->stale_start;
+    return freq.QuadPart > 0 && ticks >= freq.QuadPart * ms / 1000LL &&
+           ticks <= freq.QuadPart * FPC_STALE_LIMIT_MS / 1000LL;
+}
+
+/* Recheck after obtaining the QTEE lock. Power-down closes the gate
+ * immediately and forwards the IRP once the admitted command finishes. */
+BOOLEAN fpc_stale_rearm_current(FPC_DEV_EXT *ext, ULONG epoch, ULONG serial) {
+    KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->state_lock);
+    BOOLEAN valid = ext->wake_transaction && fpc_stale_locked(ext, epoch, serial) &&
+                    fpc_stale_due_locked(ext, FPC_STALE_FIRST_MS) &&
+                    sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_FPC_IRQ);
+    KeReleaseSpinLock(&ext->state_lock, irql);
+    return valid;
+}
 
 static void fpc_log_wake_stats(const FPC_WAKE_STATS *stats) {
-    char line[320];
+    char line[448];
     size_t pos = 0;
     ws_append_str(line, sizeof(line), &pos, "WinShengFpc v" FPC_VERSION " DISP_ON wake totals");
 #define WAKE_COUNT(field) do { \
@@ -261,6 +308,10 @@ static void fpc_log_wake_stats(const FPC_WAKE_STATS *stats) {
     WAKE_COUNT(cooldown);
     WAKE_COUNT(notified);
     WAKE_COUNT(arm_fail);
+    WAKE_COUNT(rearm);
+    WAKE_COUNT(cleared);
+    WAKE_COUNT(rearm_fail);
+    WAKE_COUNT(rearm_skip);
 #undef WAKE_COUNT
     ws_append_str(line, sizeof(line), &pos, "\r\n");
     qtee_fpc_log(line);
@@ -334,9 +385,43 @@ static VOID fpc_wake_monitor_thread(PVOID Context) {
         ++ext->wake_stats.polls;
         if (high) {
             ++ext->wake_stats.high;
+            ext->stale_low = FALSE;
             if (ext->wake_latched) ++ext->wake_stats.held;
+            if (!ext->wake_transaction && !ext->forwarding_power && ext->stale_attempts < 2 &&
+                fpc_stale_locked(ext, epoch, serial) &&
+                fpc_stale_due_locked(ext, ext->stale_attempts ? FPC_STALE_RETRY_MS : FPC_STALE_FIRST_MS)) {
+                ++ext->stale_attempts;
+                ext->wake_transaction = TRUE;
+                KeReleaseSpinLock(&ext->state_lock, irql);
+                int rc = qtee_fpc_rearm_stale(ext, epoch, serial);
+                irql = KeAcquireSpinLockRaiseToDpc(&ext->state_lock);
+                if (!rc) {
+                    ++ext->wake_stats.rearm;
+                    if (ext->wake_epoch == epoch) {
+                        ext->stale_serial = serial + 1U;
+                        ext->stale_rearmed = TRUE;
+                    }
+                } else if (rc == -16 || rc == -112) {
+                    ++ext->wake_stats.rearm_skip;
+                } else {
+                    ++ext->wake_stats.rearm_fail;
+                    ext->stale_attempts = 2;
+                }
+                KeReleaseSpinLock(&ext->state_lock, irql);
+                (void)fpc_end_wake_transaction(ext, epoch);
+                confirming = FALSE;
+                continue;
+            }
         } else {
-            ext->wake_latched = FALSE;
+            /* Ignore a momentary IRQ drop caused by DOWN_SETUP itself.
+             * No timeout, successful command or held high can emit a wake. */
+            if (ext->stale_rearmed && !ext->stale_low) {
+                ext->stale_low = TRUE;
+            } else {
+                if (ext->stale_rearmed) ++ext->wake_stats.cleared;
+                ext->stale_start = 0;
+                ext->stale_rearmed = ext->wake_latched = FALSE;
+            }
             ext->contact_deadline = 0;
             if (confirming) ++ext->wake_stats.bounce;
         }
@@ -856,10 +941,10 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
         KeReleaseSpinLock(&ext->state_lock, irql);
         KeSetEvent(&ext->wake_event, IO_NO_INCREMENT, FALSE);
         qtee_fpc_wake_waiters();
-        /* Drain only the admitted wake capture, never a parked WBF wait. */
+        /* Drain the admitted sensor command, never a parked WBF wait. */
         for (;;) {
             irql = KeAcquireSpinLockRaiseToDpc(&ext->state_lock);
-            BOOLEAN busy = ext->wake_capture || ext->forwarding_power;
+            BOOLEAN busy = ext->wake_transaction || ext->forwarding_power;
             KeReleaseSpinLock(&ext->state_lock, irql);
             if (!busy) break;
             ws_sleep_ms(1);
@@ -923,14 +1008,14 @@ static void fpc_forward_deferred_power(FPC_DEV_EXT *ext, PIRP irp) {
     (void)PoCallDriver(ext->lower_dev, irp);
 }
 
-BOOLEAN fpc_end_wake_capture(FPC_DEV_EXT *ext, ULONG epoch) {
+BOOLEAN fpc_end_wake_transaction(FPC_DEV_EXT *ext, ULONG epoch) {
     KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->state_lock);
     PIRP device = ext->deferred_power[DevicePowerState];
     PIRP system = ext->deferred_power[SystemPowerState];
     ext->deferred_power[DevicePowerState] = ext->deferred_power[SystemPowerState] = NULL;
     BOOLEAN current = ext->wake_epoch == epoch && fpc_mmio_allowed(ext);
     if (current) ext->contact_deadline = 0;
-    ext->wake_capture = FALSE;
+    ext->wake_transaction = FALSE;
     ext->forwarding_power = device || system;
     KeReleaseSpinLock(&ext->state_lock, irql);
     if (device || system) {
@@ -984,9 +1069,9 @@ static NTSTATUS dispatch_power(PDEVICE_OBJECT dev, PIRP irp) {
             }
             qtee_fpc_set_suspended(TRUE);
             KeSetEvent(&ext->wake_event, IO_NO_INCREMENT, FALSE);
-            /* Gate new accesses immediately. Let a wake capture already
+            /* Gate new accesses immediately. Let a wake command already
              * in the TA finish before forwarding D/S power-down to the bus. */
-            if (ext->wake_capture && !ext->deferred_power[type]) {
+            if (ext->wake_transaction && !ext->deferred_power[type]) {
                 sp->Control |= SL_PENDING_RETURNED;
                 ext->deferred_power[type] = irp;
                 KeReleaseSpinLock(&ext->state_lock, irql);
