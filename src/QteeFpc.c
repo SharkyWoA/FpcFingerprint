@@ -181,6 +181,9 @@ typedef struct _FPC_STATE {
     volatile LONG in_s0ix;
     KEVENT        standby_wake_ev;
     BOOLEAN       ready;
+    BOOLEAN       deferred_end_enroll;
+    FPC_DEV_EXT  *enrolling;
+    uint32_t      ended_fid; /* END succeeded, export/save may need retry */
     BOOLEAN       shm_probed;
     BOOLEAN       shm_enabled;
     BOOLEAN       rpmb_registered;
@@ -276,6 +279,9 @@ void qtee_fpc_log_kv(const char *prefix, int64_t v1, uint64_t v2) {
     if (!fpc_active()) return;
     char line[192];
     size_t pos = 0;
+    ws_append_str(line, sizeof(line), &pos, "qpc=");
+    ws_append_i64(line, sizeof(line), &pos, KeQueryPerformanceCounter(NULL).QuadPart);
+    ws_append_str(line, sizeof(line), &pos, " ");
     ws_append_str(line, sizeof(line), &pos, prefix);
     ws_append_i64(line, sizeof(line), &pos, v1);
     ws_append_str(line, sizeof(line), &pos, " aux=0x");
@@ -1302,9 +1308,19 @@ static int fpc_power_and_reset(FPC_DEV_EXT *ext) {
 
 static int32_t qtee_fpc_bio_init_locked(void);
 
+/* Caller holds fpc_lock. Keep failed END pending until acknowledged or
+ * the entire TA session is released. Never issue an SMC during standby. */
+static int finish_discard_locked(void) {
+    if (!g_fpc.deferred_end_enroll) return 0;
+    if (!fpc_active() || !g_fpc.ready) return -112;
+    int rc = fpc_small_cmd(FPC_ROUTE_BIOMETRIC, FPC_BIO_END_ENROLL);
+    if (!rc) g_fpc.deferred_end_enroll = FALSE;
+    return rc;
+}
+
 static BOOLEAN qtee_fpc_ensure_ready_locked(FPC_DEV_EXT *ext) {
     if (!fpc_active()) return FALSE;
-    if (g_fpc.ready) return TRUE;
+    if (g_fpc.ready) return finish_discard_locked() == 0;
 
     fpc_log("WinShengFpc: qtee_fpc_ensure_ready start\r\n");
 
@@ -1423,13 +1439,13 @@ static BOOLEAN qtee_fpc_ensure_ready_locked(FPC_DEV_EXT *ext) {
     }
 
     g_fpc.ready = TRUE;
-    return TRUE;
+    return finish_discard_locked() == 0;
 }
 
 BOOLEAN qtee_fpc_ensure_ready(FPC_DEV_EXT *ext) {
     fpc_lock();
     /* Status/reset queries can report a parked session without waking it. */
-    BOOLEAN ok = g_fpc.ready || qtee_fpc_ensure_ready_locked(ext);
+    BOOLEAN ok = (g_fpc.ready && !fpc_active()) || qtee_fpc_ensure_ready_locked(ext);
     fpc_unlock();
     return ok;
 }
@@ -1477,6 +1493,7 @@ void qtee_fpc_set_display_off(BOOLEAN disp_off) {
 }
 
 static void qtee_fpc_reset_session_locked(void) {
+    if (g_fpc.enrolling) fpc_set_enrolling(g_fpc.enrolling, FALSE);
     __atomic_store_n(&g_fpc.down_armed, 0, __ATOMIC_RELEASE);
     if (g_fpc.in_buf.va && g_fpc.out_buf.va) {
         uint32_t objs[5] = { g_fpc.fpc_app, g_fpc.km_app, g_fpc.app_loader, g_fpc.reg_cbo, g_fpc.client_env };
@@ -1531,14 +1548,14 @@ static BOOLEAN fpc_ready_after_resume_locked(FPC_DEV_EXT *ext, ULONG *idle_delay
     if (!g_fpc.ready) return qtee_fpc_ensure_ready_locked(ext);
     /* The idle worker can run before WBF. Preserve a confirmed down IRQ
      * until its original deadline, without overwriting a power transition. */
-    if (idle_delay_ms && resume == FPC_RESUME_DISPLAY) {
+    if (!g_fpc.deferred_end_enroll && idle_delay_ms && resume == FPC_RESUME_DISPLAY) {
         *idle_delay_ms = fpc_wake_contact_remaining_ms(ext);
         if (*idle_delay_ms) {
             (void)__sync_val_compare_and_swap(&g_fpc.resume_pending, 0, FPC_RESUME_DISPLAY);
             return TRUE;
         }
     }
-    return !resume || fpc_recover_after_resume_locked(ext);
+    return (!resume || fpc_recover_after_resume_locked(ext)) && finish_discard_locked() == 0;
 }
 
 /* PASSIVE_LEVEL, display on only. A capture owns the sensor even while
@@ -1632,14 +1649,27 @@ static int wait_gpio_irq_high_unlocking(FPC_DEV_EXT *ext, volatile LONG *cancel_
     return rc;
 }
 
+/* A single QPC budget covers every enrollment lift, IRQ and retry.
+ * Zero deadline leaves unattended identification waits unchanged. */
+static uint32_t capture_budget(int64_t deadline, uint32_t limit) {
+    if (!deadline) return limit;
+    LARGE_INTEGER freq;
+    int64_t left = deadline - KeQueryPerformanceCounter(&freq).QuadPart;
+    if (left <= 0 || freq.QuadPart <= 0) return 0;
+    int64_t ms = (left * 1000 + freq.QuadPart - 1) / freq.QuadPart;
+    return ms < limit ? (uint32_t)ms : limit;
+}
+
 static int wait_finger_lost_wet(FPC_DEV_EXT *ext, volatile LONG *cancel_flag,
                                 volatile const BOOLEAN *irp_cancel, uint32_t timeout_ms,
-                                BOOLEAN strict_zero, BOOLEAN verbose) {
+                                BOOLEAN strict_zero, BOOLEAN verbose, int64_t deadline) {
     for (unsigned iter = 0; iter < 32U; ++iter) {
         /* Enrollment requires a clean lift (zones < 2 for first 8 checks, then < 4 for moisture tolerance).
          * Unlock retry requires zones < 2 for first 5 checks, then falls back to zones < 5 for wet residue. */
         uint32_t max_zones = strict_zero ? ((iter < 8U) ? 2U : 4U) : ((iter < 5U) ? 2U : 5U);
         if ((cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)) || (irp_cancel && *irp_cancel)) return -7;
+        uint32_t budget = capture_budget(deadline, timeout_ms);
+        if (!budget) return -110;
         int rc = fpc_sensor_cmd(FPC_SENSOR_FINGER_LOST_SETUP, NULL);
         if (verbose && iter == 0) {
             fpc_log_kv("WinShengFpc: cap lost_setup rc=", rc,
@@ -1647,7 +1677,7 @@ static int wait_finger_lost_wet(FPC_DEV_EXT *ext, volatile LONG *cancel_flag,
         }
         if (rc != 0) return rc;
 
-        rc = wait_gpio_irq_high_unlocking(ext, cancel_flag, irp_cancel, timeout_ms);
+        rc = wait_gpio_irq_high_unlocking(ext, cancel_flag, irp_cancel, budget);
         if (rc != 0) {
             if (verbose) fpc_log_kv("WinShengFpc: cap lost_wait_irq rc=", rc, 0);
             return rc;
@@ -1742,9 +1772,16 @@ int32_t qtee_fpc_capture_finger(FPC_DEV_EXT *ext, volatile LONG *cancel_flag,
     fpc_lock();
 
     int rc = -5;
-    unsigned hw_errs = 0;
+    unsigned hw_errs = 0, retries = 0;
+    int64_t deadline = 0;
+    if (strict_lift) {
+        LARGE_INTEGER freq;
+        int64_t now = KeQueryPerformanceCounter(&freq).QuadPart;
+        deadline = now + freq.QuadPart * timeout_ms / 1000;
+    }
 
 restart_capture:
+    if (!capture_budget(deadline, timeout_ms)) { rc = -110; goto capture_done; }
     if (!fpc_active()) {
         /* Modern Standby S0ix: park BEFORE wait_finger_lost_wet so screen-off never
          * fails wait_finger_lost_wet with rc=-112 or hammers QTEE SMCs/GPIO polling. */
@@ -1756,8 +1793,10 @@ restart_capture:
                 rc = -7;
                 goto capture_done;
             }
+            uint32_t park_ms = capture_budget(deadline, 5000U);
+            if (!park_ms) { fpc_lock(); rc = -110; goto capture_done; }
             LARGE_INTEGER s0_to;
-            s0_to.QuadPart = -50000000LL; /* 5s safety check for synchronous irp->Cancel */
+            s0_to.QuadPart = -10000LL * park_ms;
             (void)KeWaitForSingleObject(&g_fpc.standby_wake_ev, Executive, KernelMode, FALSE, &s0_to);
         }
         fpc_lock();
@@ -1766,12 +1805,12 @@ restart_capture:
         rc = -7;
         goto capture_done;
     }
-    if (allow_wake_capture && !strict_lift && g_fpc.ready && fpc_active() &&
+    if (!g_fpc.deferred_end_enroll && allow_wake_capture && !strict_lift && g_fpc.ready && fpc_active() &&
         __atomic_load_n(&g_fpc.resume_pending, __ATOMIC_ACQUIRE) == FPC_RESUME_DISPLAY) {
         rc = fpc_capture_wake_locked(ext, cancel_flag, irp_cancel, capture_detail);
         if (rc == 0 || rc == -7) {
             fpc_unlock();
-            return rc;
+            return fpc_capture_cancelled(cancel_flag, irp_cancel) ? -7 : rc;
         }
     }
     if (!fpc_ready_after_resume_locked(ext, NULL)) {
@@ -1793,7 +1832,7 @@ restart_capture:
             if (!fpc_active()) {
                 goto restart_capture;
             }
-            int lrc = wait_finger_lost_wet(ext, cancel_flag, irp_cancel, timeout_ms, strict_lift, FALSE);
+            int lrc = wait_finger_lost_wet(ext, cancel_flag, irp_cancel, timeout_ms, strict_lift, FALSE, deadline);
             if (lrc == 0) break;
             if (lrc == -7) {
                 rc = -7;
@@ -1808,6 +1847,7 @@ restart_capture:
                 (void)__sync_val_compare_and_swap(&g_fpc.resume_pending, 0, 1);
                 goto restart_capture;
             }
+            if (lrc == -110 && strict_lift) { rc = lrc; goto capture_done; }
             if (lrc == -110) continue; /* Finger still resting on sensor: keep waiting for lift */
             fpc_log_kv("WinShengFpc: cap lost_wet err, full ldob9+reset rc=", lrc, lost_errs);
             int prc = fpc_power_and_reset(ext);
@@ -1835,6 +1875,8 @@ restart_capture:
         if (__atomic_load_n(&g_fpc.resume_pending, __ATOMIC_ACQUIRE) != 0) {
             goto restart_capture;
         }
+        uint32_t budget = capture_budget(deadline, timeout_ms);
+        if (!budget) { rc = -110; break; }
         rc = fpc_sensor_cmd(FPC_SENSOR_FINGER_DOWN_SETUP, NULL);
         if (!fpc_active()) goto restart_capture;
         if (rc != 0) {
@@ -1852,7 +1894,7 @@ restart_capture:
         }
 
         hw_errs = 0;
-        rc = wait_gpio_irq_high_unlocking(ext, cancel_flag, irp_cancel, timeout_ms);
+        rc = wait_gpio_irq_high_unlocking(ext, cancel_flag, irp_cancel, budget);
         if (rc == -7) break;
         if (!g_fpc.ready) { rc = -5; break; }
         if (rc == FPC_RC_RESUMED) {
@@ -1860,6 +1902,7 @@ restart_capture:
             goto restart_capture;
         }
         if (rc == -112) goto restart_capture;
+        if (rc == -110 && strict_lift) break;
         if (rc == -110) continue; /* Idle timeout with no finger: keep waiting silently */
         if (rc != 0) break;
 
@@ -1871,10 +1914,11 @@ restart_capture:
         if (rc == -112) goto restart_capture;
         if (rc >= 0 && capture_detail) *capture_detail = det;
         if (rc == 0) break;
+        if (strict_lift && (rc == 1 || rc == 3) && ++retries >= 8U) break;
         if (rc == 1) continue; /* TA requests immediate retry */
         if (rc == 3) {
             /* Partial/false trigger: recalibrate no-finger baseline and wait silently (never bounce UI) */
-            (void)wait_finger_lost_wet(ext, cancel_flag, irp_cancel, 2000U, FALSE, FALSE);
+            (void)wait_finger_lost_wet(ext, cancel_flag, irp_cancel, 2000U, FALSE, FALSE, deadline);
             ws_sleep_ms(20);
             continue;
         }
@@ -1888,7 +1932,7 @@ capture_done:
         (void)fpc_sensor_cmd(FPC_SENSOR_DEEP_SLEEP, NULL);
     }
     fpc_unlock();
-    return rc;
+    return fpc_capture_cancelled(cancel_flag, irp_cancel) ? -7 : rc;
 }
 
 static int db_open(uint32_t mode, uint32_t size) {
@@ -2105,9 +2149,9 @@ int32_t qtee_fpc_bio_init(void) {
     return rc;
 }
 
-int32_t qtee_fpc_begin_enroll(void) {
+int32_t qtee_fpc_begin_enroll(FPC_DEV_EXT *ext) {
     fpc_lock();
-    if (!fpc_active() || !g_fpc.ready) { fpc_unlock(); return -5; }
+    if (!fpc_active() || !g_fpc.ready || g_fpc.enrolling || finish_discard_locked()) { fpc_unlock(); return -5; }
     if (!g_fpc.km_app) {
         if (qsee_lookup("keymaster64", &g_fpc.km_app) == 0 && g_fpc.km_app) {
             (void)km_init_and_hw_auth();
@@ -2131,6 +2175,10 @@ int32_t qtee_fpc_begin_enroll(void) {
         auth_rc = gk_authorize_enrollment();
         rc = (auth_rc != 0) ? auth_rc : fpc_small_cmd(FPC_ROUTE_BIOMETRIC, FPC_BIO_BEGIN_ENROLL);
     }
+    if (!rc) {
+        g_fpc.enrolling = ext;
+        fpc_set_enrolling(ext, TRUE);
+    }
     fpc_unlock();
     return rc;
 }
@@ -2139,6 +2187,7 @@ int32_t qtee_fpc_enroll_sample(uint32_t *remaining_out) {
     if (!remaining_out) return -5;
     fpc_lock();
     if (!fpc_active() || !g_fpc.ready) { fpc_unlock(); return -5; }
+    if (!g_fpc.enrolling || g_fpc.ended_fid) { fpc_unlock(); return -5; }
     int rc = fpc_small_cmd(FPC_ROUTE_BIOMETRIC, FPC_BIO_ENROLL);
     if (rc >= 0) {
         memcpy(remaining_out, (uint8_t *)g_fpc.small_buf.va + FPC_FIELD_U32_OFFSET, 4U);
@@ -2148,12 +2197,17 @@ int32_t qtee_fpc_enroll_sample(uint32_t *remaining_out) {
     return rc;
 }
 
-void qtee_fpc_discard_enroll(void) {
+int32_t qtee_fpc_discard_enroll(void) {
     fpc_lock();
-    if (fpc_active() && g_fpc.ready) {
-        (void)fpc_small_cmd(FPC_ROUTE_BIOMETRIC, FPC_BIO_END_ENROLL);
+    if (g_fpc.enrolling) {
+        g_fpc.deferred_end_enroll = !g_fpc.ended_fid;
+        g_fpc.ended_fid = 0;
+        fpc_set_enrolling(g_fpc.enrolling, FALSE);
+        g_fpc.enrolling = NULL;
     }
+    int rc = finish_discard_locked();
     fpc_unlock();
+    return rc;
 }
 
 int32_t qtee_fpc_end_enroll_and_export(uint32_t *finger_id_out, uint8_t **db_blob_out, uint32_t *db_size_out) {
@@ -2161,32 +2215,39 @@ int32_t qtee_fpc_end_enroll_and_export(uint32_t *finger_id_out, uint8_t **db_blo
     *finger_id_out = 0; *db_blob_out = NULL; *db_size_out = 0;
     fpc_lock();
     if (!fpc_active() || !g_fpc.ready) { fpc_unlock(); return -5; }
-    int rc = fpc_small_cmd(FPC_ROUTE_BIOMETRIC, FPC_BIO_END_ENROLL);
-    if (rc != 0) { fpc_unlock(); return rc; }
-    memcpy(finger_id_out, (uint8_t *)g_fpc.small_buf.va + FPC_FIELD_U32_OFFSET, 4U);
+    if (!g_fpc.enrolling) { fpc_unlock(); return -5; }
+    int rc = 0;
+    if (!g_fpc.ended_fid) {
+        rc = fpc_small_cmd(FPC_ROUTE_BIOMETRIC, FPC_BIO_END_ENROLL);
+        if (rc != 0) { fpc_unlock(); return rc; }
+        memcpy(&g_fpc.ended_fid, (uint8_t *)g_fpc.small_buf.va + FPC_FIELD_U32_OFFSET, 4U);
+        if (!g_fpc.ended_fid) { fpc_unlock(); return -5; }
+    }
+    *finger_id_out = g_fpc.ended_fid;
 
     uint8_t *full_db = NULL;
     uint32_t full_sz = 0;
     rc = db_export_locked(&full_db, &full_sz);
     if (rc == 0 && full_db && full_sz) {
-        if (!fpc_save_db_file(full_db, full_sz)) {
+        uint8_t *tag = ExAllocatePool2(POOL_FLAG_NON_PAGED, FPC_DB_MARKER_SIZE, FPC_POOL_TAG);
+        if (!tag) {
+            rc = -12;
+        } else if (!fpc_save_db_file(full_db, full_sz)) {
+            ExFreePoolWithTag(tag, FPC_POOL_TAG);
             rc = -5;
         } else {
             g_fpc.db_loaded = TRUE;
             g_fpc.db_pruned = FALSE;
             fpc_log_enrolled_count("WinShengFpc: end_enroll enum_ids rc=");
-            /* Return a small 64-byte marker to WBF (actual multi-finger DB stays persisted in winsheng_fpc.db) */
-            uint8_t *tag = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED, 64U, FPC_POOL_TAG);
-            if (tag) {
-                memset(tag, 0, 64U);
-                memcpy(tag, "WSFPCDB1", 8U);
-                memcpy(tag + 8U, finger_id_out, 4U);
-                memcpy(tag + 12U, &full_sz, 4U);
-                *db_blob_out = tag;
-                *db_size_out = 64U;
-            } else {
-                rc = -12;
-            }
+            memset(tag, 0, FPC_DB_MARKER_SIZE);
+            memcpy(tag, "WSFPCDB1", 8U);
+            memcpy(tag + 8U, finger_id_out, 4U);
+            memcpy(tag + 12U, &full_sz, 4U);
+            *db_blob_out = tag;
+            *db_size_out = FPC_DB_MARKER_SIZE;
+            g_fpc.ended_fid = 0;
+            fpc_set_enrolling(g_fpc.enrolling, FALSE);
+            g_fpc.enrolling = NULL;
         }
         ExFreePoolWithTag(full_db, FPC_POOL_TAG);
     }
@@ -2290,6 +2351,8 @@ int32_t qtee_fpc_identify_loaded(volatile uint8_t *tlmm_va,
     if (reject_detail_out) *reject_detail_out = 0;
     fpc_lock();
     if (!fpc_active() || !g_fpc.ready) { fpc_unlock(); return -5; }
+
+    if (finish_discard_locked()) { fpc_unlock(); return -5; }
 
     /* Fallback for legacy WBF records enrolled before winsheng_fpc.db existed */
     if (!g_fpc.db_loaded && fallback_db && fallback_sz > 64U) {

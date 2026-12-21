@@ -2,6 +2,10 @@
 #include <assert.h>
 #include <stdio.h>
 #include "QteeFpc.c"
+LARGE_INTEGER KeQueryPerformanceCounter(PLARGE_INTEGER f) {
+    if (f) f->QuadPart = 1000;
+    return (LARGE_INTEGER){.QuadPart=200};
+}
 static int opens, writes, closes, transition;
 void RtlInitUnicodeString(PUNICODE_STRING u, const WCHAR *w) {}
 NTSTATUS ZwCreateFile(PHANDLE h, ULONG a, POBJECT_ATTRIBUTES o, PIO_STATUS_BLOCK i, PLARGE_INTEGER l, ULONG f,
@@ -29,6 +33,8 @@ NTSTATUS ZwClose(HANDLE h) {
     return 0;
 }
 int main(void) {
+    assert(capture_budget(0, 30000) == 30000); /* unattended */
+    assert(capture_budget(350, 30000) == 150 && capture_budget(200, 30000) == 0);
     g_fpc.suspended = 1;
     qtee_fpc_log("D3");
     g_fpc.suspended = 0;

@@ -87,7 +87,7 @@ static const WS_GUID kBfpCaptureFormat = {
 #define WINBIO_PURPOSE_ENROLL_FOR_IDENTIFICATION 0x10u
 
 #define WINBIO_DATA_FLAG_RAW               0x20u
-#define WINBIO_DATA_FLAG_PROCESSED         0x40u
+#define WINBIO_DATA_FLAG_PROCESSED         0x80u
 #define WINBIO_DATA_FLAG_OPTION_MASK_PRESENT 0x08u
 
 #define WINBIO_FP_TOO_HIGH                 1u
@@ -126,11 +126,17 @@ static const WS_GUID kBfpCaptureFormat = {
 #define WS_WINBIO_E_DATABASE_NO_SUCH_RECORD ((int32_t)0x8009801BL)
 #define WS_WINBIO_E_DATABASE_NO_RESULTS    ((int32_t)0x8009801FL)
 #define WS_WINBIO_E_DATABASE_NO_MORE_RECORDS ((int32_t)0x80098020L)
-#define WS_WINBIO_E_DUPLICATE_ENROLLMENT   ((int32_t)0x8009801DL)
-#define WS_WINBIO_E_DEVICE_FAILURE         ((int32_t)0x80098026L)
+#define WS_WINBIO_E_DUPLICATE_ENROLLMENT   ((int32_t)0x8009801CL)
+#define WS_WINBIO_E_DEVICE_FAILURE         ((int32_t)0x80098036L)
 
 #define WINBIO_MAX_STRING_LEN              256u
-#define WINBIO_BIR_FIELD_NEVER_VALID       0u
+#define WINBIO_BIR_FIELD_BIOMETRIC_TYPE        0x0040u
+#define WINBIO_BIR_FIELD_BIOMETRIC_SUBTYPE     0x0080u
+#define WINBIO_BIR_FIELD_CBEFF_HEADER_VERSION  0x0100u
+#define WINBIO_BIR_FIELD_PATRON_HEADER_VERSION 0x0200u
+#define WINBIO_BIR_FIELD_BIOMETRIC_PURPOSE     0x0400u
+#define WINBIO_BIR_FIELD_QUALITY               0x1000u
+#define BFP_ENROLL_SAMPLES                     26u
 
 /* Exact Windows SDK winbio_types.h / winbio_ioctl.h binary layouts */
 typedef struct _WS_WINBIO_VERSION {
@@ -187,6 +193,11 @@ typedef struct _WS_WINBIO_SENSOR_ATTRIBUTES {
     uint32_t          SupportedFormatEntries;
     WS_WINBIO_REGISTERED_FORMAT SupportedFormat[1];
 } WS_WINBIO_SENSOR_ATTRIBUTES;
+
+typedef struct _WS_WINBIO_BLANK_PAYLOAD {
+    uint32_t PayloadSize;
+    int32_t  WinBioHresult;
+} WS_WINBIO_BLANK_PAYLOAD;
 
 typedef struct _WS_WINBIO_DIAGNOSTICS {
     uint32_t PayloadSize;
@@ -294,5 +305,14 @@ typedef struct _BFP_ENROLLMENT_RECORD {
 } BFP_ENROLLMENT_RECORD;
 
 #pragma pack(pop)
+
+_Static_assert(sizeof(WS_WINBIO_BLANK_PAYLOAD) == 8, "RESET ABI");
+_Static_assert(sizeof(WS_WINBIO_DIAGNOSTICS) == 20, "diagnostics ABI");
+_Static_assert(sizeof(WS_WINBIO_BIR_HEADER) == 48, "BIR header ABI");
+_Static_assert(sizeof(WS_WINBIO_CAPTURE_PARAMETERS) == 32, "capture parameters ABI");
+_Static_assert(offsetof(WS_WINBIO_CAPTURE_DATA, CaptureDataBytes) == 20, "capture ABI");
+_Static_assert(sizeof(BFP_CAPTURE_BIR) == 104, "capture BIR ABI");
+_Static_assert(sizeof(BFP_ENROLL_STATUS) == 24, "update ABI");
+_Static_assert(sizeof(BFP_ENROLL_COMMIT) == 16, "commit ABI");
 
 #endif /* WINSHENG_FPC_H */
