@@ -15,6 +15,7 @@
 #include "WinShengFpc.h"
 #include "QteeFpc.h"
 
+#define FPC_VERSION "1.0.50.2"
 #define FPC_DRV_POOL 0x44504657U /* 'WFPD' */
 
 /* GUID_CONSOLE_DISPLAY_STATE = {6fe69556-704a-47a0-8f24-c28d936fda47} (0=all displays off / Modern Standby, 1=on, 2=dim) */
@@ -39,6 +40,12 @@ DLLIMPORT void NTAPI RtlFreeUnicodeString(PUNICODE_STRING UnicodeString);
 
 DLLIMPORT NTSTATUS NTAPI ZwWaitForSingleObject(HANDLE Handle, BOOLEAN Alertable, PLARGE_INTEGER Timeout);
 
+/* Cumulative, so an interrupted log write loses no counts. */
+typedef struct {
+    ULONG off, armed, blocked, d3, sleep, stale;
+    ULONG polls, high, bounce, held, cooldown, notified, arm_fail;
+} FPC_WAKE_STATS;
+
 struct _FPC_DEV_EXT {
     PDEVICE_OBJECT    fdo;
     PDEVICE_OBJECT    pdo;
@@ -56,14 +63,15 @@ struct _FPC_DEV_EXT {
     BOOLEAN           in_sleep;
     BOOLEAN           in_d3;
     BOOLEAN           in_s0ix;
-    PVOID             lpe_reg;
     PVOID             disp_reg;
     /* Wake-on-touch: low-power S0ix monitor thread + ShengKeys wake bridge */
     PVOID             wake_thread;
     KEVENT            wake_event;
     KEVENT            wake_exited;
     BOOLEAN           wake_stopping;
-    volatile ULONG    wake_notifications;
+    BOOLEAN           wake_latched;
+    ULONG             wake_epoch;
+    FPC_WAKE_STATS    wake_stats;
     PCALLBACK_OBJECT  wake_cb_obj;
     uint32_t          nonce_seq;
     BFP_CAPTURE_TOKEN last_token;
@@ -79,6 +87,10 @@ static BOOLEAN fpc_mmio_allowed(FPC_DEV_EXT *ext) {
     return ext->started && !ext->removing && !ext->in_d3 && !ext->in_sleep && ext->tlmm_va;
 }
 
+BOOLEAN fpc_capture_busy(FPC_DEV_EXT *ext) {
+    return __atomic_load_n(&ext->capture_in_flight, __ATOMIC_ACQUIRE) != 0;
+}
+
 BOOLEAN fpc_read_irq(FPC_DEV_EXT *ext) {
     KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->state_lock);
     BOOLEAN high = fpc_mmio_allowed(ext) && sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_FPC_IRQ);
@@ -88,7 +100,7 @@ BOOLEAN fpc_read_irq(FPC_DEV_EXT *ext) {
 
 BOOLEAN fpc_set_reset(FPC_DEV_EXT *ext, BOOLEAN configure, BOOLEAN high) {
     KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->state_lock);
-    BOOLEAN allowed = fpc_mmio_allowed(ext);
+    BOOLEAN allowed = fpc_mmio_allowed(ext) && !ext->in_s0ix;
     if (allowed) {
         if (configure) {
             sm8550_gpio_cfg(ext->tlmm_va, SHENG_GPIO_FPC_IRQ, 0U, 0U, TLMM_PULL_DOWN, FALSE);
@@ -119,6 +131,13 @@ static void fpc_clear_cancel(FPC_DEV_EXT *ext) {
     KeReleaseSpinLock(&ext->state_lock, irql);
 }
 
+/* Caller holds state_lock. Do not arm a newly created thread until we
+ * have a joinable reference, even if the display was already off at START. */
+static BOOLEAN fpc_wake_monitor_allowed(FPC_DEV_EXT *ext) {
+    return !ext->wake_stopping && ext->wake_thread && ext->wake_cb_obj &&
+           ext->in_s0ix && fpc_mmio_allowed(ext);
+}
+
 /* No file I/O or blocking waits in the power setting callback. */
 static NTSTATUS fpc_disp_callback(const void *SettingGuid, PVOID Value, ULONG ValueLength, PVOID Context) {
     (void)SettingGuid;
@@ -127,10 +146,27 @@ static NTSTATUS fpc_disp_callback(const void *SettingGuid, PVOID Value, ULONG Va
     BOOLEAN off = *(const ULONG *)Value == 0U;
     KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->state_lock);
     if (ext->in_s0ix != off) {
+        ++ext->wake_epoch;
+        /* Publish recovery before releasing parked captures. */
+        if (!off) qtee_fpc_notify_resume();
         qtee_fpc_set_s0ix(off);
         qtee_fpc_set_display_off(off);
         ext->in_s0ix = off;
-        if (!off) qtee_fpc_notify_resume();
+        if (off) {
+            ++ext->wake_stats.off;
+            if (qtee_fpc_wake_armed()) ++ext->wake_stats.armed;
+            if (ext->in_d3) ++ext->wake_stats.d3;
+            if (ext->in_sleep) ++ext->wake_stats.sleep;
+            if (!fpc_wake_monitor_allowed(ext)) {
+                ++ext->wake_stats.blocked;
+            } else {
+                /* A pre-existing IRQ (e.g. the power-button press or a
+                 * finger-lost IRQ) must not turn the display straight back on.
+                 * A real low here also releases a latch from the prior sleep. */
+                ext->wake_latched = sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_FPC_IRQ);
+                if (ext->wake_latched) ++ext->wake_stats.stale;
+            }
+        }
         KeSetEvent(&ext->wake_event, IO_NO_INCREMENT, FALSE);
     }
     KeReleaseSpinLock(&ext->state_lock, irql);
@@ -146,36 +182,45 @@ static void copy_ascii_to_utf16(uint16_t *dst, size_t max_chars, const char *src
     dst[i] = 0;
 }
 
-/* ---- Wake-on-touch (Modern Standby S0ix) ----
- * While all displays are off, the capture path parks completely (no QTEE SMCs).
- * This dedicated low-power thread keeps watching the FPC1553 IRQ GPIO level so a
- * finger touch can wake the display: it notifies ShengKeys.sys (QcomPower) via
- * \Callback\ShengFpcWake, which emits the same HID "System Wake Up" report used
- * for Hall lid-open. The DISP_ON power callback then clears in_s0ix and the
- * parked capture IRP resumes through the normal resume-recovery path, so the
- * same touch continues into a Windows Hello unlock.
- *
- * Power safety: pure TLMM GPIO level reads at 10 Hz (2 samples 20 ms apart to
- * debounce), no QTEE SMCs, no file I/O in the polling loop; zero work (infinite
- * wait) whenever the display is on or the device is in D3/system sleep. The
- * FPC1553 keeps its capacitive finger-detect IRQ armed in deep sleep (the same
- * mechanism Android uses for screen-off fingerprint wake). */
+/* Prepare finger detect while awake. Standby is GPIO-only. Do not
+ * unmask the shared TLMM interrupt or leave raw edge status pending. */
 #define STATUS_TIMEOUT ((NTSTATUS)0x00000102L)
-#define FPC_WAKE_POLL_MS      100U  /* 10 Hz idle poll while display off */
-#define FPC_WAKE_DEBOUNCE_MS  20U   /* second confirming sample spacing */
-#define FPC_WAKE_COOLDOWN_MS  3000U /* min spacing between wake notifications */
+#define FPC_WAKE_POLL_MS       50U
+#define FPC_WAKE_DEBOUNCE_MS   10U
+#define FPC_WAKE_COOLDOWN_MS 3000U
+#define FPC_WAKE_RETRIES        3U
 
-/* Caller holds state_lock. Do not arm a newly created thread until we
- * have a joinable reference, even if the display was already off at START. */
-static BOOLEAN fpc_wake_monitor_allowed(FPC_DEV_EXT *ext) {
-    return !ext->wake_stopping && ext->wake_thread && ext->wake_cb_obj &&
-           ext->in_s0ix && fpc_mmio_allowed(ext);
+static void fpc_log_wake_stats(const FPC_WAKE_STATS *stats) {
+    char line[320];
+    size_t pos = 0;
+    ws_append_str(line, sizeof(line), &pos, "WinShengFpc v" FPC_VERSION " DISP_ON wake totals");
+#define WAKE_COUNT(field) do { \
+    ws_append_str(line, sizeof(line), &pos, " " #field "="); \
+    ws_append_u64(line, sizeof(line), &pos, stats->field, 0); \
+} while (0)
+    WAKE_COUNT(off);
+    WAKE_COUNT(armed);
+    WAKE_COUNT(blocked);
+    WAKE_COUNT(d3);
+    WAKE_COUNT(sleep);
+    WAKE_COUNT(stale);
+    WAKE_COUNT(polls);
+    WAKE_COUNT(high);
+    WAKE_COUNT(bounce);
+    WAKE_COUNT(held);
+    WAKE_COUNT(cooldown);
+    WAKE_COUNT(notified);
+    WAKE_COUNT(arm_fail);
+#undef WAKE_COUNT
+    ws_append_str(line, sizeof(line), &pos, "\r\n");
+    qtee_fpc_log(line);
 }
 
 static VOID fpc_wake_monitor_thread(PVOID Context) {
     FPC_DEV_EXT *ext = (FPC_DEV_EXT *)Context;
-    BOOLEAN latched = FALSE;
     BOOLEAN confirming = FALSE;
+    BOOLEAN reported_arm = FALSE;
+    ULONG logged = 0, retries = 0;
     int64_t last_wake_qpc = 0;
     LARGE_INTEGER freq = { .QuadPart = 0 };
     (void)KeQueryPerformanceCounter(&freq);
@@ -183,65 +228,107 @@ static VOID fpc_wake_monitor_thread(PVOID Context) {
 
     for (;;) {
         KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->state_lock);
-        BOOLEAN monitoring = fpc_wake_monitor_allowed(ext);
+        /* An in-flight capture may still be completing DOWN_SETUP. With
+         * no owner and no arm, sleep until the next power/PnP event. */
+        BOOLEAN monitoring = fpc_wake_monitor_allowed(ext) &&
+                             (fpc_capture_busy(ext) || qtee_fpc_wake_armed());
         BOOLEAN stopping = ext->wake_stopping;
+        BOOLEAN awake = !stopping && ext->wake_thread && !ext->in_s0ix && fpc_mmio_allowed(ext);
+        ULONG epoch = ext->wake_epoch;
+        BOOLEAN held = ext->wake_latched;
+        FPC_WAKE_STATS stats;
+        BOOLEAN flush = awake && logged != ext->wake_stats.off;
+        if (flush) stats = ext->wake_stats;
         KeReleaseSpinLock(&ext->state_lock, irql);
         if (stopping) break;
-        if (!monitoring) {
-            last_wake_qpc = 0;
+
+        ULONG delay = 0;
+        if (monitoring) {
+            delay = confirming ? FPC_WAKE_DEBOUNCE_MS : FPC_WAKE_POLL_MS;
+            if (held || !qtee_fpc_wake_armed()) delay = 100U;
+        } else {
             confirming = FALSE;
+            if (flush) {
+                fpc_log_wake_stats(&stats);
+                logged = stats.off;
+            }
+            /* Bounded retries for early boot / transient TA or rail failure.
+             * All waits (including retry) are interrupted by power or PnP. */
+            if (awake && !fpc_capture_busy(ext)) {
+                if (!qtee_fpc_prepare_wake(ext)) {
+                    irql = KeAcquireSpinLockRaiseToDpc(&ext->state_lock);
+                    ++ext->wake_stats.arm_fail;
+                    KeReleaseSpinLock(&ext->state_lock, irql);
+                    if (retries < FPC_WAKE_RETRIES) delay = 1000U << retries++;
+                } else if (!reported_arm && qtee_fpc_wake_armed()) {
+                    qtee_fpc_log("WinShengFpc v" FPC_VERSION " finger-down detection armed\r\n");
+                    reported_arm = TRUE;
+                }
+            }
         }
 
-        /* Both the 100 ms poll and the 20 ms confirmation are interruptible.
-         * A transition invalidates a partial pair, never a held-high latch. */
-        LARGE_INTEGER timeout;
-        timeout.QuadPart = -10000LL * (confirming ? FPC_WAKE_DEBOUNCE_MS : FPC_WAKE_POLL_MS);
+        LARGE_INTEGER timeout = { .QuadPart = -10000LL * delay };
         NTSTATUS wait = KeWaitForSingleObject(&ext->wake_event, Executive, KernelMode,
-                                              FALSE, monitoring ? &timeout : NULL);
+                                              FALSE, delay ? &timeout : NULL);
         irql = KeAcquireSpinLockRaiseToDpc(&ext->state_lock);
-        if (!fpc_wake_monitor_allowed(ext) || wait != STATUS_TIMEOUT) {
+        if (!monitoring || !fpc_wake_monitor_allowed(ext) ||
+            epoch != ext->wake_epoch || wait != STATUS_TIMEOUT) {
             KeReleaseSpinLock(&ext->state_lock, irql);
+            if (wait != STATUS_TIMEOUT) retries = 0;
             confirming = FALSE;
             continue;
         }
         BOOLEAN high = sm8550_gpio_read(ext->tlmm_va, SHENG_GPIO_FPC_IRQ);
-        KeReleaseSpinLock(&ext->state_lock, irql);
-        if (!high) latched = FALSE;
-        if (!high || latched) {
-            confirming = FALSE;
-            continue;
+        ++ext->wake_stats.polls;
+        if (high) {
+            ++ext->wake_stats.high;
+            if (ext->wake_latched) ++ext->wake_stats.held;
+        } else {
+            ext->wake_latched = FALSE;
+            if (confirming) ++ext->wake_stats.bounce;
         }
-        if (!confirming) {
-            confirming = TRUE;
+        BOOLEAN candidate = high && !ext->wake_latched && qtee_fpc_wake_armed();
+        KeReleaseSpinLock(&ext->state_lock, irql);
+        if (!candidate || !confirming) {
+            confirming = candidate;
             continue;
         }
         confirming = FALSE;
         LARGE_INTEGER now = KeQueryPerformanceCounter(NULL);
-        if (last_wake_qpc && now.QuadPart - last_wake_qpc < cooldown_ticks) continue;
 
-        /* Revalidate after debounce. Run foreign callback code at PASSIVE_LEVEL.
-         * REMOVE holds the callback reference until the thread has exited. */
+        /* Revalidate after debounce, even if OFF/ON/OFF coalesced. REMOVE
+         * holds the callback reference until this thread has exited. */
         irql = KeAcquireSpinLockRaiseToDpc(&ext->state_lock);
-        BOOLEAN notify = fpc_wake_monitor_allowed(ext);
+        BOOLEAN notify = fpc_wake_monitor_allowed(ext) && epoch == ext->wake_epoch &&
+                         qtee_fpc_wake_armed() && !ext->wake_latched;
+        if (notify && last_wake_qpc && now.QuadPart - last_wake_qpc < cooldown_ticks) {
+            ++ext->wake_stats.cooldown;
+            notify = FALSE;
+        }
+        if (notify) {
+            ext->wake_latched = TRUE;
+            ++ext->wake_stats.notified;
+        }
         KeReleaseSpinLock(&ext->state_lock, irql);
         if (!notify) continue;
         ExNotifyCallback(ext->wake_cb_obj, (PVOID)(ULONG_PTR)WINSHENG_FPC_WAKE_ARG_TOUCH, NULL);
-        latched = TRUE;
         last_wake_qpc = now.QuadPart;
-        ++ext->wake_notifications;
     }
     KeSetEvent(&ext->wake_exited, IO_NO_INCREMENT, FALSE);
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 static void fpc_start_wake_monitor(FPC_DEV_EXT *ext) {
-    if (ext->wake_thread || !ext->wake_cb_obj) return;
+    if (ext->wake_thread || !ext->wake_cb_obj || !ext->disp_reg) return;
     KeInitializeEvent(&ext->wake_exited, NotificationEvent, FALSE);
     ext->wake_stopping = FALSE;
     HANDLE th = NULL;
     NTSTATUS st = PsCreateSystemThread(&th, SYNCHRONIZE, NULL, NULL, NULL,
                                        fpc_wake_monitor_thread, ext);
-    if (!NT_SUCCESS(st)) return;
+    if (!NT_SUCCESS(st)) {
+        qtee_fpc_log_kv("WinShengFpc: wake thread creation failed st=", st, 0);
+        return;
+    }
 
     PVOID thread = NULL;
     st = ObReferenceObjectByHandle(th, SYNCHRONIZE, NULL, KernelMode, &thread, NULL);
@@ -258,6 +345,7 @@ static void fpc_start_wake_monitor(FPC_DEV_EXT *ext) {
         /* The event marks the last extension access. Join on the still-open
          * kernel handle as well so driver code cannot unload during exit. */
         (void)ZwWaitForSingleObject(th, FALSE, NULL);
+        qtee_fpc_log_kv("WinShengFpc: wake thread reference failed st=", st, 0);
     }
     ZwClose(th);
 }
@@ -333,8 +421,8 @@ static NTSTATUS dispatch_ioctl_inner(FPC_DEV_EXT *ext, PIRP irp) {
         }
         ext->has_capture = FALSE;
         memset(&ext->last_token, 0, sizeof(ext->last_token));
-        fpc_clear_cancel(ext);
-
+        /* Leave cancellation set for a slow capture. The next admitted
+         * capture clears it before starting a new operation. */
         BOOLEAN ok = qtee_fpc_ensure_ready(ext);
         WS_WINBIO_DIAGNOSTICS *d = (WS_WINBIO_DIAGNOSTICS *)buf;
         memset(d, 0, sizeof(*d));
@@ -633,7 +721,18 @@ static NTSTATUS dispatch_ioctl(PDEVICE_OBJECT dev, PIRP irp) {
     if (!fpc_io_enter(ext)) {
         return complete_irp(irp, STATUS_NO_SUCH_DEVICE, 0);
     }
+    ULONG code = IoGetCurrentIrpStackLocation(irp)->Parameters.DeviceIoControl.IoControlCode;
     NTSTATUS st = dispatch_ioctl_inner(ext, irp);
+    /* A capture may have owned resume work when the worker last ran.
+     * Enrollment and auto-recalibration also change sensor mode. */
+    if (code == IOCTL_BIOMETRIC_CAPTURE_DATA || code == IOCTL_BFP_BEGIN_ENROLL ||
+        code == IOCTL_BFP_IDENTIFY || code == IOCTL_BIOMETRIC_RESET ||
+        (code == IOCTL_BIOMETRIC_GET_SENSOR_STATUS && !qtee_fpc_wake_armed())) {
+        KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->state_lock);
+        if (!ext->in_s0ix && !fpc_capture_busy(ext))
+            KeSetEvent(&ext->wake_event, IO_NO_INCREMENT, FALSE);
+        KeReleaseSpinLock(&ext->state_lock, irql);
+    }
     fpc_io_leave(ext);
     return st;
 }
@@ -653,13 +752,18 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
             }
             if (!ext->disp_reg) {
                 NTSTATUS disp_st = PoRegisterPowerSettingCallback(NULL, kGuidConsoleDisplayState, fpc_disp_callback, ext, &ext->disp_reg);
-                qtee_fpc_log_kv("WinShengFpc: DISP cb reg st=", (int64_t)disp_st, (uint64_t)(uintptr_t)ext->disp_reg);
+                qtee_fpc_log_kv("WinShengFpc: DISP cb reg st=", disp_st, ext->disp_reg != NULL);
             }
             KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->state_lock);
             ext->started = TRUE;
+            ++ext->wake_epoch;
+            qtee_fpc_set_suspended(!fpc_mmio_allowed(ext));
             KeReleaseSpinLock(&ext->state_lock, irql);
-            (void)qtee_fpc_ensure_ready(ext);
+            BOOLEAN ready = qtee_fpc_ensure_ready(ext);
             fpc_start_wake_monitor(ext);
+            qtee_fpc_log_kv("WinShengFpc v" FPC_VERSION " START ready=", ready,
+                            (ext->disp_reg ? 1U : 0U) | (ext->wake_cb_obj ? 2U : 0U) |
+                            (ext->wake_thread ? 4U : 0U));
             /* Re-arm after STOP/START even without a new display callback. */
             KeSetEvent(&ext->wake_event, IO_NO_INCREMENT, FALSE);
             if (ext->iface_registered) {
@@ -673,6 +777,9 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
         minor == IRP_MN_REMOVE_DEVICE) {
         KIRQL irql = KeAcquireSpinLockRaiseToDpc(&ext->state_lock);
         ext->started = FALSE;
+        ++ext->wake_epoch;
+        qtee_fpc_set_suspended(TRUE);
+        qtee_fpc_notify_resume();
         if (minor != IRP_MN_STOP_DEVICE) __atomic_store_n(&ext->removing, 1, __ATOMIC_RELEASE);
         if (minor == IRP_MN_REMOVE_DEVICE) ext->wake_stopping = TRUE;
         __atomic_store_n(&ext->cancel_flag, 1, __ATOMIC_RELEASE);
@@ -698,10 +805,6 @@ static NTSTATUS dispatch_pnp(PDEVICE_OBJECT dev, PIRP irp) {
         /* Never free the extension under a pending power completion or IOCTL. */
         while (__atomic_load_n(&ext->active_io, __ATOMIC_ACQUIRE) != 0) {
             ws_sleep_ms(5);
-        }
-        if (ext->lpe_reg) {
-            PoUnregisterPowerSettingCallback(ext->lpe_reg);
-            ext->lpe_reg = NULL;
         }
         if (ext->disp_reg) {
             PoUnregisterPowerSettingCallback(ext->disp_reg);
@@ -743,7 +846,9 @@ static NTSTATUS fpc_power_up_complete(PDEVICE_OBJECT dev, PIRP irp, PVOID contex
         BOOLEAN *down = sp->Parameters.Power.Type == DevicePowerState ? &ext->in_d3 : &ext->in_sleep;
         if (*down) {
             *down = FALSE;
+            ++ext->wake_epoch;
             qtee_fpc_notify_resume();
+            qtee_fpc_set_suspended(!fpc_mmio_allowed(ext));
             KeSetEvent(&ext->wake_event, IO_NO_INCREMENT, FALSE);
         }
         KeReleaseSpinLock(&ext->state_lock, irql);
@@ -763,6 +868,12 @@ static NTSTATUS dispatch_power(PDEVICE_OBJECT dev, PIRP irp) {
         if (down) {
             if (type == DevicePowerState) ext->in_d3 = TRUE;
             else ext->in_sleep = TRUE;
+            ++ext->wake_epoch;
+            if (ext->in_s0ix) {
+                if (type == DevicePowerState) ++ext->wake_stats.d3;
+                else ++ext->wake_stats.sleep;
+            }
+            qtee_fpc_set_suspended(TRUE);
             KeSetEvent(&ext->wake_event, IO_NO_INCREMENT, FALSE);
         } else if (!ext->removing) {
             /* Keep the gate closed until the bus actually completes D0/S0. */
@@ -829,7 +940,7 @@ static void driver_unload(PDRIVER_OBJECT drv) {
 NTSTATUS DriverEntry(PDRIVER_OBJECT drv, PUNICODE_STRING reg_path) {
     (void)reg_path;
     qtee_fpc_init_wake_event();
-    qtee_fpc_log("=== WinShengFpc v1.0.50.1 DriverEntry (SM8550 FPC1553 WBDI + wake-on-touch) ===\r\n");
+    qtee_fpc_log("=== WinShengFpc v" FPC_VERSION " DriverEntry (SM8550 FPC1553 WBDI + wake-on-touch) ===\r\n");
     drv->DriverExtension->AddDevice = add_device;
     drv->DriverUnload = driver_unload;
     drv->MajorFunction[IRP_MJ_CREATE] = dispatch_create_close;

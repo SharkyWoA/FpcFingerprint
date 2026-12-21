@@ -12,6 +12,7 @@
 
 /* Keep TLMM accesses inside the device power/PnP lock. */
 typedef struct _FPC_DEV_EXT FPC_DEV_EXT;
+BOOLEAN fpc_capture_busy(FPC_DEV_EXT *ext);
 BOOLEAN fpc_read_irq(FPC_DEV_EXT *ext);
 BOOLEAN fpc_set_reset(FPC_DEV_EXT *ext, BOOLEAN configure, BOOLEAN high);
 void    qtee_fpc_init_wake_event(void);
@@ -22,6 +23,9 @@ void    qtee_fpc_log_kv(const char *prefix, int64_t val, uint64_t aux);
 
 /* Initialize QTEE session (SMCInvoke, SHMBridge, RPMB listener, fpcsheng TA, keymaster64). */
 BOOLEAN qtee_fpc_ensure_ready(FPC_DEV_EXT *ext);
+BOOLEAN qtee_fpc_prepare_wake(FPC_DEV_EXT *ext);
+BOOLEAN qtee_fpc_wake_armed(void);
+void    qtee_fpc_set_suspended(BOOLEAN suspended);
 void    qtee_fpc_notify_resume(void);
 void    qtee_fpc_set_display_off(BOOLEAN disp_off);
 void    qtee_fpc_set_s0ix(BOOLEAN in_s0ix);
