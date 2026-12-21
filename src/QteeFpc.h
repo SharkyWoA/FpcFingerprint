@@ -55,10 +55,12 @@ int32_t qtee_fpc_capture_finger(FPC_DEV_EXT *ext, volatile LONG *cancel_flag,
 
 /* Biometric / Enrollment / Identification operations */
 int32_t qtee_fpc_bio_init(void);
-int32_t qtee_fpc_begin_enroll(void);
+void    fpc_set_enrolling(FPC_DEV_EXT *ext, BOOLEAN active);
+int32_t qtee_fpc_begin_enroll(FPC_DEV_EXT *ext);
 int32_t qtee_fpc_enroll_sample(uint32_t *remaining_out);
 int32_t qtee_fpc_end_enroll_and_export(uint32_t *finger_id_out, uint8_t **db_blob_out, uint32_t *db_size_out);
-void    qtee_fpc_discard_enroll(void);
+#define FPC_DB_MARKER_SIZE 64U
+int32_t qtee_fpc_discard_enroll(void);
 int32_t qtee_fpc_identify_loaded(volatile uint8_t *tlmm_va,
                                  const uint8_t *fallback_db, uint32_t fallback_sz,
                                  const uint32_t *valid_fids, uint32_t valid_cnt,

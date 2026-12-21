@@ -36,6 +36,16 @@ __declspec(dllimport) HANDLE __stdcall GetProcessHeap(void);
 __declspec(dllimport) LPVOID __stdcall HeapAlloc(HANDLE, DWORD, SIZE_T);
 __declspec(dllimport) BOOL   __stdcall HeapFree(HANDLE, DWORD, LPVOID);
 
+typedef struct {
+    uintptr_t Internal, InternalHigh;
+    DWORD Offset, OffsetHigh;
+    HANDLE hEvent;
+} WS_OVERLAPPED;
+_Static_assert(sizeof(WS_OVERLAPPED) == 32, "ARM64 OVERLAPPED");
+__declspec(dllimport) HANDLE __stdcall CreateEventW(LPVOID, BOOL, BOOL, const uint16_t *);
+__declspec(dllimport) BOOL __stdcall GetOverlappedResult(HANDLE, WS_OVERLAPPED *, DWORD *, BOOL);
+__declspec(dllimport) BOOL __stdcall CloseHandle(HANDLE);
+
 /* ---- Minimal WBF Engine / Storage Interface ABI (winbio_adapter.h, Win10/11 ARM64) ---- */
 #define WINBIO_ENGINE_INTERFACE_VERSION_1 0x00000001u
 #define WINBIO_ID_TYPE_SID                3u
@@ -114,7 +124,10 @@ struct _WS_WINBIO_PIPELINE {
 typedef struct _WS_ENGINE_CTX {
     BOOLEAN           enroll_active;
     BOOLEAN           has_token;
-    uint32_t          remaining;
+    BOOLEAN           enroll_complete;
+    HRESULT           last_enroll_hr;
+    uint32_t          last_reject_detail;
+    BFP_ENROLL_COMMIT *pending_record; /* retry AddRecord without repeating TA END */
     BFP_CAPTURE_TOKEN last_token;
 } WS_ENGINE_CTX;
 
@@ -122,8 +135,26 @@ static HRESULT send_vendor(WS_WINBIO_PIPELINE *p, ULONG code, void *in_buf, DWOR
     DWORD local_ret = 0;
     if (ret_sz) *ret_sz = 0;
     if (!p || !p->SensorHandle || p->SensorHandle == INVALID_HANDLE_VALUE) return WS_WINBIO_E_DEVICE_FAILURE;
-    if (!DeviceIoControl(p->SensorHandle, code, in_buf, in_sz, out_buf, out_sz, &local_ret, NULL)) {
-        return HRESULT_FROM_WIN32(GetLastError());
+    WS_OVERLAPPED ov = {0};
+    ov.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!ov.hEvent) return WS_WINBIO_E_DEVICE_FAILURE;
+    /* A synchronous completion already supplies the byte count. Never
+     * resubmit a state-changing command after an ambiguous failure. */
+    BOOL ok = DeviceIoControl(p->SensorHandle, code, in_buf, in_sz, out_buf, out_sz, &local_ret, &ov);
+    DWORD err = ok ? 0 : GetLastError();
+    if (err == 997U /* ERROR_IO_PENDING */) {
+        ok = GetOverlappedResult(p->SensorHandle, &ov, &local_ret, TRUE);
+        err = ok ? 0 : GetLastError();
+    }
+    CloseHandle(ov.hEvent);
+    if (!ok) return err ? HRESULT_FROM_WIN32(err) : WS_WINBIO_E_DEVICE_FAILURE;
+    if (local_ret > out_sz || (code != IOCTL_BFP_COMMIT_ENROLL && local_ret != out_sz))
+        return WS_WINBIO_E_DEVICE_FAILURE;
+    if (out_sz) {
+        DWORD payload;
+        if (!out_buf || local_ret < sizeof(payload)) return WS_WINBIO_E_DEVICE_FAILURE;
+        memcpy(&payload, out_buf, sizeof(payload));
+        if (payload != local_ret) return WS_WINBIO_E_DEVICE_FAILURE;
     }
     if (ret_sz) *ret_sz = local_ret;
     return WS_S_OK;
@@ -137,25 +168,41 @@ static HRESULT __stdcall EngAttach(WS_WINBIO_PIPELINE *p) {
     return WS_S_OK;
 }
 
-static HRESULT __stdcall EngDetach(WS_WINBIO_PIPELINE *p) {
-    if (!p) return WS_E_INVALIDARG;
-    WS_ENGINE_CTX *ctx = (WS_ENGINE_CTX *)p->EngineContext;
-    if (ctx) {
-        memset(ctx, 0, sizeof(*ctx));
-        HeapFree(GetProcessHeap(), 0, ctx);
-        p->EngineContext = NULL;
+static void reset_context(WS_ENGINE_CTX *ctx) {
+    if (ctx->pending_record) {
+        memset(ctx->pending_record, 0, ctx->pending_record->PayloadSize);
+        HeapFree(GetProcessHeap(), 0, ctx->pending_record);
     }
+    memset(ctx, 0, sizeof(*ctx));
+}
+
+static HRESULT __stdcall EngDiscardEnrollment(WS_WINBIO_PIPELINE *p) {
+    if (!p || !p->EngineContext) return WS_E_INVALIDARG;
+    WS_ENGINE_CTX *ctx = p->EngineContext;
+    if (ctx->enroll_active && !ctx->pending_record) {
+        HRESULT hr = send_vendor(p, IOCTL_BFP_DISCARD_ENROLL, NULL, 0, NULL, 0, NULL);
+        if (hr < 0) {
+            ctx->has_token = ctx->enroll_complete = FALSE;
+            ctx->last_reject_detail = 0;
+            return ctx->last_enroll_hr = hr;
+        }
+    }
+    reset_context(ctx);
     return WS_S_OK;
 }
 
 static HRESULT __stdcall EngClearContext(WS_WINBIO_PIPELINE *p) {
-    if (!p || !p->EngineContext) return WS_E_INVALIDARG;
-    WS_ENGINE_CTX *ctx = (WS_ENGINE_CTX *)p->EngineContext;
-    ctx->enroll_active = FALSE;
-    ctx->has_token = FALSE;
-    ctx->remaining = 0;
-    memset(&ctx->last_token, 0, sizeof(ctx->last_token));
-    return WS_S_OK;
+    return EngDiscardEnrollment(p);
+}
+
+static HRESULT __stdcall EngDetach(WS_WINBIO_PIPELINE *p) {
+    if (!p) return WS_E_INVALIDARG;
+    if (!p->EngineContext) return WS_S_OK;
+    HRESULT hr = EngClearContext(p);
+    if (hr < 0) reset_context(p->EngineContext); /* file cleanup is the final backstop */
+    HeapFree(GetProcessHeap(), 0, p->EngineContext);
+    p->EngineContext = NULL;
+    return hr;
 }
 
 static HRESULT __stdcall EngQueryPreferredFormat(WS_WINBIO_PIPELINE *p, WS_WINBIO_REGISTERED_FORMAT *std_fmt, WS_GUID *vendor_fmt) {
@@ -191,31 +238,38 @@ static HRESULT __stdcall EngSetHashAlgorithm(WS_WINBIO_PIPELINE *p, SIZE_T sz, u
 static HRESULT __stdcall EngQuerySampleHint(WS_WINBIO_PIPELINE *p, SIZE_T *hint) {
     (void)p;
     if (!hint) return WS_E_INVALIDARG;
-    *hint = 26; /* FPC1553 side-mounted sensor TA starts at remaining=26 (0x1A) */
+    *hint = BFP_ENROLL_SAMPLES; /* FPC1553 side-mounted sensor TA starts at remaining=26 (0x1A) */
     return WS_S_OK;
 }
 
 static HRESULT __stdcall EngAcceptSampleData(WS_WINBIO_PIPELINE *p, WS_WINBIO_BIR *bir, SIZE_T bir_sz, uint8_t purpose, uint32_t *reject_detail) {
-    (void)purpose;
+    (void)purpose; /* the sensor may refine the framework purpose */
     if (reject_detail) *reject_detail = 0;
-    if (!p || !p->EngineContext || !bir || bir_sz < sizeof(BFP_CAPTURE_BIR)) {
-        return WS_E_INVALIDARG;
-    }
-    WS_ENGINE_CTX *ctx = (WS_ENGINE_CTX *)p->EngineContext;
+    if (!p || !p->EngineContext) return WS_E_INVALIDARG;
+    WS_ENGINE_CTX *ctx = p->EngineContext;
+    ctx->has_token = FALSE;
+    memset(&ctx->last_token, 0, sizeof(ctx->last_token));
     BFP_CAPTURE_BIR *cb = (BFP_CAPTURE_BIR *)bir;
+    if (!cb || bir_sz < sizeof(*cb) ||
+        cb->Bir.HeaderBlock.Offset != offsetof(BFP_CAPTURE_BIR, Header) ||
+        cb->Bir.HeaderBlock.Size != sizeof(cb->Header) ||
+        cb->Bir.StandardDataBlock.Offset != offsetof(BFP_CAPTURE_BIR, Token) ||
+        cb->Bir.StandardDataBlock.Size != sizeof(cb->Token) ||
+        cb->Token.PayloadSize != sizeof(cb->Token) ||
+        cb->Header.Purpose != cb->Token.Purpose)
+        return WS_E_INVALIDARG;
     HRESULT hr = send_vendor(p, IOCTL_BFP_VALIDATE_CAPTURE, &cb->Token, sizeof(cb->Token), NULL, 0, NULL);
     if (hr >= 0) {
         ctx->last_token = cb->Token;
         ctx->has_token = TRUE;
-    } else {
-        ctx->has_token = FALSE;
-        memset(&ctx->last_token, 0, sizeof(ctx->last_token));
     }
     return hr;
 }
 
 static HRESULT __stdcall EngExportEngineData(WS_WINBIO_PIPELINE *p, uint8_t flags, WS_WINBIO_BIR **bir, SIZE_T *bir_sz) {
-    (void)p; (void)flags; (void)bir; (void)bir_sz;
+    (void)p; (void)flags;
+    if (bir) *bir = NULL;
+    if (bir_sz) *bir_sz = 0;
     return WS_E_NOTIMPL;
 }
 
@@ -370,11 +424,16 @@ static HRESULT __stdcall EngIdentifyFeatureSet(WS_WINBIO_PIPELINE *p, WS_WINBIO_
 static HRESULT __stdcall EngCreateEnrollment(WS_WINBIO_PIPELINE *p) {
     if (!p || !p->EngineContext) return WS_E_INVALIDARG;
     WS_ENGINE_CTX *ctx = (WS_ENGINE_CTX *)p->EngineContext;
+    if (ctx->enroll_active) {
+        HRESULT hr = EngDiscardEnrollment(p);
+        if (hr < 0) return hr;
+    }
+    reset_context(ctx);
     BFP_BEGIN_ENROLL req = { (uint32_t)sizeof(req), WINBIO_SUBTYPE_NO_INFORMATION };
     HRESULT hr = send_vendor(p, IOCTL_BFP_BEGIN_ENROLL, &req, sizeof(req), NULL, 0, NULL);
     if (hr >= 0) {
         ctx->enroll_active = TRUE;
-        ctx->remaining = 26;
+        ctx->last_enroll_hr = WS_WINBIO_I_MORE_DATA;
     }
     return hr;
 }
@@ -383,24 +442,34 @@ static HRESULT __stdcall EngUpdateEnrollment(WS_WINBIO_PIPELINE *p, uint32_t *re
     if (reject) *reject = 0;
     if (!p || !p->EngineContext) return WS_E_INVALIDARG;
     WS_ENGINE_CTX *ctx = (WS_ENGINE_CTX *)p->EngineContext;
-    BFP_ENROLL_STATUS st;
-    memset(&st, 0, sizeof(st));
+    if (!ctx->enroll_active || ctx->enroll_complete || ctx->pending_record)
+        return WS_WINBIO_E_INVALID_DEVICE_STATE;
+    ctx->last_reject_detail = 0;
+    if (!ctx->has_token) return ctx->last_enroll_hr = WS_WINBIO_E_INVALID_DEVICE_STATE;
+    ctx->has_token = FALSE;
+    BFP_ENROLL_STATUS st = {0};
     HRESULT hr = send_vendor(p, IOCTL_BFP_UPDATE_ENROLL, NULL, 0, &st, sizeof(st), NULL);
-    if (hr < 0) {
-        return hr;
+    if (hr < 0) return ctx->last_enroll_hr = hr;
+    hr = st.WinBioHresult;
+    if ((hr == WS_S_OK && (st.Remaining || st.RejectDetail)) ||
+        (hr > 0 && (hr != WS_WINBIO_I_MORE_DATA || !st.Remaining)))
+        hr = WS_WINBIO_E_DEVICE_FAILURE;
+    if (hr == WS_WINBIO_E_BAD_CAPTURE) {
+        ctx->last_reject_detail = st.RejectDetail ? st.RejectDetail : WINBIO_FP_POOR_QUALITY;
+        if (reject) *reject = ctx->last_reject_detail;
     }
-    ctx->remaining = st.Remaining;
-    if (st.WinBioHresult == WS_WINBIO_E_BAD_CAPTURE && reject) {
-        *reject = st.RejectDetail ? st.RejectDetail : WINBIO_FP_POOR_QUALITY;
-    }
-    return st.WinBioHresult;
+    ctx->enroll_complete = hr == WS_S_OK;
+    return ctx->last_enroll_hr = hr;
 }
 
 static HRESULT __stdcall EngGetEnrollmentStatus(WS_WINBIO_PIPELINE *p, uint32_t *reject) {
     if (reject) *reject = 0;
-    if (!p || !p->EngineContext) return WS_E_INVALIDARG;
-    WS_ENGINE_CTX *ctx = (WS_ENGINE_CTX *)p->EngineContext;
-    return (ctx->remaining > 0) ? WS_WINBIO_I_MORE_DATA : WS_S_OK;
+    if (!p) return WS_E_INVALIDARG;
+    WS_ENGINE_CTX *ctx = p->EngineContext;
+    if (!ctx || !ctx->enroll_active) return WS_WINBIO_E_INVALID_DEVICE_STATE;
+    if (reject) *reject = ctx->last_reject_detail;
+    if (ctx->enroll_complete) return WS_S_OK;
+    return ctx->last_enroll_hr ? ctx->last_enroll_hr : WS_WINBIO_I_MORE_DATA;
 }
 
 static HRESULT __stdcall EngGetEnrollmentHash(WS_WINBIO_PIPELINE *p, uint8_t **hash, SIZE_T *hash_sz) {
@@ -422,50 +491,30 @@ static HRESULT __stdcall EngCommitEnrollment(WS_WINBIO_PIPELINE *p, WS_WINBIO_ID
     (void)payload; (void)payload_sz;
     if (!p || !p->EngineContext || !p->StorageInterface || !id) return WS_E_INVALIDARG;
     WS_ENGINE_CTX *ctx = (WS_ENGINE_CTX *)p->EngineContext;
-    HANDLE heap = GetProcessHeap();
-    DWORD cap = BFP_COMMIT_BUF_BYTES;
-    uint8_t *out = (uint8_t *)HeapAlloc(heap, HEAP_ZERO_MEMORY, cap);
-    if (!out) return WS_E_OUTOFMEMORY;
-    DWORD ret_sz = 0;
-    HRESULT hr = send_vendor(p, IOCTL_BFP_COMMIT_ENROLL, NULL, 0, out, cap, &ret_sz);
-    if (hr >= 0) {
-        if (ret_sz <= sizeof(BFP_ENROLL_COMMIT)) {
-            hr = WS_WINBIO_E_DEVICE_FAILURE;
-        } else {
-            BFP_ENROLL_COMMIT cm;
-            memcpy(&cm, out, sizeof(cm));
-            if (cm.DatabaseBytes == 0 || cm.DatabaseBytes > ret_sz - (DWORD)sizeof(BFP_ENROLL_COMMIT)) {
-                hr = WS_WINBIO_E_DEVICE_FAILURE;
-            } else {
-                BFP_ENROLLMENT_RECORD rec = { cm.TemplateId, cm.FingerId };
-                uint32_t idx_vec[1] = { 0 };
-                WS_WINBIO_STORAGE_RECORD srec;
-                memset(&srec, 0, sizeof(srec));
-                srec.Identity = id;
-                srec.SubFactor = sub;
-                srec.IndexVector = idx_vec;
-                srec.IndexElementCount = 1;
-                srec.TemplateBlob = out + sizeof(BFP_ENROLL_COMMIT);
-                srec.TemplateBlobSize = cm.DatabaseBytes;
-                srec.PayloadBlob = (uint8_t *)&rec;
-                srec.PayloadBlobSize = sizeof(rec);
-                hr = p->StorageInterface->AddRecord(p, &srec);
-            }
+    if (!ctx->enroll_active || !ctx->enroll_complete) return WS_WINBIO_E_INVALID_DEVICE_STATE;
+    BFP_ENROLL_COMMIT *cm = ctx->pending_record;
+    if (!cm) {
+        cm = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, BFP_COMMIT_BUF_BYTES);
+        if (!cm) return WS_E_OUTOFMEMORY;
+        DWORD bytes = 0;
+        HRESULT hr = send_vendor(p, IOCTL_BFP_COMMIT_ENROLL, NULL, 0, cm, BFP_COMMIT_BUF_BYTES, &bytes);
+        if (hr < 0 || bytes <= sizeof(*cm) || cm->DatabaseBytes != bytes - sizeof(*cm) ||
+            !cm->FingerId || !cm->TemplateId) {
+            HeapFree(GetProcessHeap(), 0, cm);
+            return hr < 0 ? hr : WS_WINBIO_E_DEVICE_FAILURE;
         }
+        ctx->pending_record = cm;
     }
-    memset(out, 0, cap);
-    HeapFree(heap, 0, out);
-    ctx->enroll_active = FALSE;
-    ctx->has_token = FALSE;
+    BFP_ENROLLMENT_RECORD rec = { cm->TemplateId, cm->FingerId };
+    uint32_t index = 0;
+    WS_WINBIO_STORAGE_RECORD srec = {
+        .Identity = id, .SubFactor = sub, .IndexVector = &index, .IndexElementCount = 1,
+        .TemplateBlob = (uint8_t *)(cm + 1), .TemplateBlobSize = cm->DatabaseBytes,
+        .PayloadBlob = (uint8_t *)&rec, .PayloadBlobSize = sizeof(rec)
+    };
+    HRESULT hr = p->StorageInterface->AddRecord(p, &srec);
+    if (hr >= 0) reset_context(ctx);
     return hr;
-}
-
-static HRESULT __stdcall EngDiscardEnrollment(WS_WINBIO_PIPELINE *p) {
-    if (!p || !p->EngineContext) return WS_E_INVALIDARG;
-    WS_ENGINE_CTX *ctx = (WS_ENGINE_CTX *)p->EngineContext;
-    ctx->enroll_active = FALSE;
-    ctx->has_token = FALSE;
-    return send_vendor(p, IOCTL_BFP_DISCARD_ENROLL, NULL, 0, NULL, 0, NULL);
 }
 
 static HRESULT __stdcall EngControlUnit(WS_WINBIO_PIPELINE *p, uint32_t c, uint8_t *i, SIZE_T is, uint8_t *o, SIZE_T os, SIZE_T *rs, uint32_t *od) {
