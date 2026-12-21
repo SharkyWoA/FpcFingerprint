@@ -51,7 +51,7 @@ def verify_pe_arm64(path: Path, expect_subsystem: int) -> None:
     print(f"[OK] Verified ARM64 PE32+: {path.name} ({len(data):,} bytes, subsystem={subsystem})")
 
 
-DRIVER_VERSION = "1.0.49.1"
+DRIVER_VERSION = "1.0.50.1"
 
 
 def main() -> int:
@@ -81,7 +81,8 @@ def main() -> int:
         "ZwCreateFile", "ZwReadFile", "ZwWriteFile", "ZwFlushBuffersFile",
         "ZwDeviceIoControlFile", "ZwClose", "ZwQueryInformationFile", "ZwSetInformationFile",
         "KeDelayExecutionThread", "KeStallExecutionProcessor", "KeQueryPerformanceCounter",
-        "KeInitializeEvent", "KeSetEvent", "KeWaitForSingleObject",
+        "KeInitializeEvent", "KeSetEvent", "KeWaitForSingleObject", "ZwWaitForSingleObject",
+        "KeInitializeSpinLock", "KeAcquireSpinLockRaiseToDpc", "KeReleaseSpinLock",
         "IoCreateDevice", "IoDeleteDevice", "IoAttachDeviceToDeviceStack", "IoDetachDevice",
         "IoForwardIrpSynchronously", "IofCallDriver", "IofCompleteRequest",
         "IoRegisterDeviceInterface", "IoSetDeviceInterfaceState",
@@ -89,6 +90,9 @@ def main() -> int:
         "PoRegisterPowerSettingCallback", "PoUnregisterPowerSettingCallback",
         "RtlInitUnicodeString", "RtlFreeUnicodeString",
         "ExAllocatePool2", "ExFreePoolWithTag",
+        "PsCreateSystemThread", "PsTerminateSystemThread",
+        "ObReferenceObjectByHandle", "ObfDereferenceObject",
+        "ExCreateCallback", "ExNotifyCallback",
     ]
     nt_lib = make_import_lib(zig, obj_dir, "ntoskrnl.exe", nt_syms)
 
