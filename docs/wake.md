@@ -13,7 +13,13 @@ Get-Content "$dir\winsheng_fpc.log" -Tail 80
 
 1. Check for the new version at DriverEntry, START or DISP_ON. The display flags start at zero. An early file open can fail silently, and the next append at 64 KiB overwrites the old log. START normally shows `ready=1 aux=0x7`. The mask bits are 1 for display registration, 2 for the callback object and 4 for the referenced worker. A successful PnP start alone does not establish sensor readiness.
 2. With the cover open, let the screen time out without touching the power button. Wait several seconds. Hold the sensor for half a second without pressing it. If needed, wake manually, then read the log again. Repeat with a brief tap and with a longer standby interval. Compare successive **cumulative** totals within one device lifetime.
-3. Compare an idle WbioSrvc run with Windows Hello capture and cancellation. Check enrollment and identification separately. Waking the display does not authenticate anyone. After resume the normal calibration path may require lifting and reapplying the finger.
+3. Keep an enrolled finger on the sensor through display wake. Check that Windows Hello can unlock without a second touch. Repeat with an unenrolled finger and confirm that the session stays locked. Test enrollment and cancellation separately.
+
+## Using the wake touch
+
+The monitor records the time limit and sensor state when it confirms a touch. For up to 1.5 seconds from that confirmation, the idle worker leaves the detector armed for Windows Hello. The window does not restart when the screen turns on. The monitor stores no image or match result.
+
+After the display turns on, a WBF verification or identification request can make one fresh capture while the same detector is armed, the IRQ is still high and the device remains in D0/S0. Windows Hello still requires a successful fingerprint match. Enrollment continues to require a lift. A late request, a released finger, a sensor reset or a partial capture returns to normal calibration and may require touching again. A power transition or cancellation during capture discards the result.
 
 | Change in DISP_ON wake totals | Interpretation |
 | --- | --- |

@@ -168,11 +168,15 @@ typedef struct _STORAGE_RPMB_DESCRIPTOR_MIN {
     ULONG FrameFormat;
 } STORAGE_RPMB_DESCRIPTOR_MIN;
 
+/* A real power transition or TA failure always overrides display-only wake. */
+#define FPC_RESUME_DISPLAY 2L
+
 typedef struct _FPC_STATE {
     volatile LONG busy;
     volatile LONG resume_pending;
     volatile LONG suspended;
     volatile LONG down_armed;
+    volatile ULONG arm_serial;
     volatile LONG disp_off;
     volatile LONG in_s0ix;
     KEVENT        standby_wake_ev;
@@ -841,8 +845,10 @@ static int fpc_sensor_cmd(uint32_t op, uint32_t *detail) {
     uint64_t ts = fpc_day_ms();
     memcpy((uint8_t *)g_fpc.small_buf.va + 8, &ts, 8U);
     int st = fpc_transfer_dma(&g_fpc.small_buf, FPC_SMALL_MEM_ID, FPC_SMALL_SHARED_SIZE);
-    if (op == FPC_SENSOR_FINGER_DOWN_SETUP && st == 0)
+    if (op == FPC_SENSOR_FINGER_DOWN_SETUP && st == 0) {
+        __atomic_add_fetch(&g_fpc.arm_serial, 1, __ATOMIC_RELEASE);
         __atomic_store_n(&g_fpc.down_armed, 1, __ATOMIC_RELEASE);
+    }
     if (st >= 0 && detail) {
         memcpy(detail, (uint8_t *)g_fpc.small_buf.va + FPC_FIELD_U32_OFFSET, 4U);
     }
@@ -1386,6 +1392,15 @@ BOOLEAN qtee_fpc_wake_armed(void) {
     return __atomic_load_n(&g_fpc.down_armed, __ATOMIC_ACQUIRE) != 0;
 }
 
+ULONG qtee_fpc_arm_serial(void) {
+    return __atomic_load_n(&g_fpc.arm_serial, __ATOMIC_ACQUIRE);
+}
+
+void qtee_fpc_notify_display_resume(void) {
+    (void)__sync_val_compare_and_swap(&g_fpc.resume_pending, 0, FPC_RESUME_DISPLAY);
+    qtee_fpc_wake_waiters();
+}
+
 void qtee_fpc_notify_resume(void) {
     __atomic_store_n(&g_fpc.resume_pending, 1, __ATOMIC_SEQ_CST);
     qtee_fpc_wake_waiters();
@@ -1450,22 +1465,32 @@ static BOOLEAN fpc_recover_after_resume_locked(FPC_DEV_EXT *ext) {
 
 /* Both paths consume resume work under fpc_lock. A fresh initialization
  * already votes the rail and resets the sensor. */
-static BOOLEAN fpc_ready_after_resume_locked(FPC_DEV_EXT *ext) {
+static BOOLEAN fpc_ready_after_resume_locked(FPC_DEV_EXT *ext, ULONG *idle_delay_ms) {
     if (!fpc_active()) return FALSE;
     LONG resume = __atomic_exchange_n(&g_fpc.resume_pending, 0, __ATOMIC_SEQ_CST);
     if (!g_fpc.ready) return qtee_fpc_ensure_ready_locked(ext);
+    /* The idle worker can run before WBF. Preserve a confirmed down IRQ
+     * until its original deadline, without overwriting a power transition. */
+    if (idle_delay_ms && resume == FPC_RESUME_DISPLAY) {
+        *idle_delay_ms = fpc_wake_contact_remaining_ms(ext);
+        if (*idle_delay_ms) {
+            (void)__sync_val_compare_and_swap(&g_fpc.resume_pending, 0, FPC_RESUME_DISPLAY);
+            return TRUE;
+        }
+    }
     return !resume || fpc_recover_after_resume_locked(ext);
 }
 
 /* PASSIVE_LEVEL, display on only. A capture owns the sensor even while
  * dropping fpc_lock for its finger-lost / finger-down waits. Idle detection
  * needs no image, enrollment, RPMB registration or running WBF service. */
-BOOLEAN qtee_fpc_prepare_wake(FPC_DEV_EXT *ext) {
+BOOLEAN qtee_fpc_prepare_wake(FPC_DEV_EXT *ext, ULONG *delay_ms) {
+    *delay_ms = 0;
     fpc_lock();
     BOOLEAN ok = TRUE;
     if (fpc_active() && !fpc_capture_busy(ext)) {
-        ok = fpc_ready_after_resume_locked(ext);
-        if (ok && !qtee_fpc_wake_armed()) {
+        ok = fpc_ready_after_resume_locked(ext, delay_ms);
+        if (ok && !*delay_ms && !qtee_fpc_wake_armed()) {
             int rc = fpc_sensor_cmd(FPC_SENSOR_FINGER_DOWN_SETUP, NULL);
             ok = rc == 0;
             if (!ok) {
@@ -1543,6 +1568,7 @@ static int wait_gpio_irq_high_unlocking(FPC_DEV_EXT *ext, volatile LONG *cancel_
     if ((cancel_flag && __atomic_load_n(cancel_flag, __ATOMIC_ACQUIRE)) || (irp_cancel && *irp_cancel)) return -7;
     if (!fpc_active()) return -112;
     if (!g_fpc.ready) return -5;
+    if (__atomic_load_n(&g_fpc.resume_pending, __ATOMIC_ACQUIRE)) return FPC_RC_RESUMED;
     return rc;
 }
 
@@ -1611,9 +1637,45 @@ static int fpc_sensor_capture_locked(BOOLEAN wait_for_finger, uint32_t *detail_o
     return rc;
 }
 
+static BOOLEAN fpc_capture_cancelled(volatile LONG *flag, volatile const BOOLEAN *irp_cancel) {
+    return (flag && __atomic_load_n(flag, __ATOMIC_ACQUIRE)) || (irp_cancel && *irp_cancel);
+}
+
+/* WBF CAPTURE_DATA only, with fpc_lock held. Refresh the rail but do not
+ * reset away the pending down IRQ. A new sensor capture is mandatory. */
+static int fpc_capture_wake_locked(FPC_DEV_EXT *ext, volatile LONG *cancel_flag,
+                                   volatile const BOOLEAN *irp_cancel, uint32_t *detail) {
+    ULONG epoch = 0;
+    if (!fpc_begin_wake_capture(ext, &epoch)) return -5;
+    uint32_t det = 0;
+    int rc = -5;
+    if (__sync_val_compare_and_swap(&g_fpc.resume_pending, FPC_RESUME_DISPLAY, 0) == FPC_RESUME_DISPLAY &&
+        !fpc_capture_cancelled(cancel_flag, irp_cancel) && fpc_enable_ldob9()) {
+        ws_sleep_ms(3);
+        if (!fpc_capture_cancelled(cancel_flag, irp_cancel) &&
+            !__atomic_load_n(&g_fpc.resume_pending, __ATOMIC_ACQUIRE) &&
+            fpc_wake_capture_current(ext, epoch, TRUE))
+            rc = fpc_sensor_capture_locked(TRUE, &det);
+    }
+    if (rc == 0 && fpc_wake_capture_current(ext, epoch, FALSE))
+        (void)fpc_sensor_cmd(FPC_SENSOR_DEEP_SLEEP, NULL);
+    if (!fpc_end_wake_capture(ext, epoch) || fpc_capture_cancelled(cancel_flag, irp_cancel) ||
+        !fpc_active() || __atomic_load_n(&g_fpc.resume_pending, __ATOMIC_ACQUIRE)) {
+        __atomic_store_n(&g_fpc.resume_pending, 1, __ATOMIC_RELEASE);
+        return -7;
+    }
+    if (rc != 0) {
+        /* Partial, lost or expired contact. Recalibrate before the next down. */
+        __atomic_store_n(&g_fpc.resume_pending, 1, __ATOMIC_RELEASE);
+        return -5;
+    }
+    if (detail) *detail = det;
+    return 0;
+}
+
 int32_t qtee_fpc_capture_finger(FPC_DEV_EXT *ext, volatile LONG *cancel_flag,
                                 volatile const BOOLEAN *irp_cancel,
-                                BOOLEAN wait_finger_lost_first,
+                                BOOLEAN allow_wake_capture,
                                 BOOLEAN strict_lift,
                                 uint32_t timeout_ms, uint32_t *capture_detail) {
     if (capture_detail) *capture_detail = 0;
@@ -1644,7 +1706,15 @@ restart_capture:
         rc = -7;
         goto capture_done;
     }
-    if (!fpc_ready_after_resume_locked(ext)) {
+    if (allow_wake_capture && !strict_lift && g_fpc.ready && fpc_active() &&
+        __atomic_load_n(&g_fpc.resume_pending, __ATOMIC_ACQUIRE) == FPC_RESUME_DISPLAY) {
+        rc = fpc_capture_wake_locked(ext, cancel_flag, irp_cancel, capture_detail);
+        if (rc == 0 || rc == -7) {
+            fpc_unlock();
+            return rc;
+        }
+    }
+    if (!fpc_ready_after_resume_locked(ext, NULL)) {
         if (!fpc_active()) goto restart_capture;
         fpc_unlock();
         return -5;
@@ -1653,7 +1723,6 @@ restart_capture:
     /* Always run wait_finger_lost_wet before FINGER_DOWN_SETUP (matches xiaomi-sheng-fingerprint):
      * wakes sensor from deep sleep, clears stale IRQ, and calibrates FPC1553 capacitive baseline & gain.
      * Skipping this causes progressive image quality drift (qual 0x2B -> 0x0D, rej=6) across unlocks! */
-    (void)wait_finger_lost_first;
     {
         unsigned lost_errs = 0;
         for (;;) {
@@ -1676,7 +1745,7 @@ restart_capture:
                 goto restart_capture;
             }
             if (lrc == FPC_RC_RESUMED) {
-                __atomic_store_n(&g_fpc.resume_pending, 1, __ATOMIC_RELEASE);
+                (void)__sync_val_compare_and_swap(&g_fpc.resume_pending, 0, 1);
                 goto restart_capture;
             }
             if (lrc == -110) continue; /* Finger still resting on sensor: keep waiting for lift */
@@ -1727,7 +1796,7 @@ restart_capture:
         if (rc == -7) break;
         if (!g_fpc.ready) { rc = -5; break; }
         if (rc == FPC_RC_RESUMED) {
-            __atomic_store_n(&g_fpc.resume_pending, 1, __ATOMIC_SEQ_CST);
+            (void)__sync_val_compare_and_swap(&g_fpc.resume_pending, 0, 1);
             goto restart_capture;
         }
         if (rc == -112) goto restart_capture;

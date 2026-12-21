@@ -17,6 +17,9 @@ static BOOLEAN mock_read(volatile void *base, uint32_t pin) {
 
 static FPC_DEV_EXT ex;
 static int tick, scenario, phase, interrupt_stage, fail_ref, object;
+static int contact_case, display_resume, power_starts, forwards;
+static ULONG arm_serial;
+static PIRP forwarded;
 static PKSTART_ROUTINE worker;
 static DEVICE_OBJECT dev = {.DeviceExtension = &ex};
 static NTSTATUS power(ULONG type, ULONG state, NTSTATUS result) {
@@ -93,11 +96,56 @@ NTSTATUS ZwClose(HANDLE h) {
     closed = 1;
     return 0;
 }
+static void display(ULONG v) { fpc_disp_callback(NULL, &v, sizeof(v), &ex); }
+static void check_contact(void) {
+    ULONG epoch = 0;
+    assert(phase == 3 && !fpc_wake_contact_remaining_ms(&ex));
+    display(1); /* Synchronous resume inside the wake notification. */
+    assert(display_resume == 1 && !resume && fpc_wake_contact_remaining_ms(&ex) == FPC_WAKE_CONTACT_MS);
+    switch (contact_case) {
+    case 1:
+        tick += FPC_WAKE_CONTACT_MS - 1;
+        assert(fpc_wake_contact_remaining_ms(&ex) == 1);
+        ++tick;
+        break;
+    case 2: ++arm_serial; break;
+    case 3: ex.enroll_active = TRUE; break;
+    case 4: gpio = FALSE; break;
+    case 5: display(0); display(1); break;
+    }
+    if (contact_case >= 1 && contact_case <= 5) {
+        assert(!fpc_wake_contact_remaining_ms(&ex) && !fpc_begin_wake_capture(&ex, &epoch));
+        return;
+    }
+    assert(fpc_begin_wake_capture(&ex, &epoch) && !fpc_begin_wake_capture(&ex, &epoch));
+    assert(fpc_wake_capture_current(&ex, epoch, TRUE));
+    if (!contact_case) {
+        assert(fpc_end_wake_capture(&ex, epoch) && !fpc_wake_contact_remaining_ms(&ex));
+        assert(!fpc_begin_wake_capture(&ex, &epoch));
+        return;
+    }
+    ULONG type = contact_case == 6 ? DevicePowerState : SystemPowerState;
+    ULONG state = type == DevicePowerState ? PowerDeviceD3 : 3;
+    IO_STACK_LOCATION stack[3] = {0};
+    IRP irp = {0};
+    irp.Tail.CurrentStackLocation = &stack[1];
+    stack[1].MinorFunction = IRP_MN_SET_POWER;
+    stack[1].Parameters.Power.Type = type;
+    stack[1].Parameters.Power.State = state;
+    assert(dispatch_power(&dev, &irp) == STATUS_PENDING);
+    assert(type == DevicePowerState ? ex.in_d3 : ex.in_sleep);
+    assert(!power_starts && !forwards && (stack[1].Control & SL_PENDING_RETURNED));
+    assert(!fpc_wake_capture_current(&ex, epoch, FALSE) && !fpc_read_irq(&ex));
+    assert(!fpc_end_wake_capture(&ex, epoch) && !ex.wake_capture && !ex.deferred_power[type]);
+    assert(!ex.forwarding_power && power_starts == 1 && forwards == 1 && forwarded == &irp);
+    assert(stack[0].MinorFunction == IRP_MN_SET_POWER && !stack[0].Control);
+    assert(stack[0].Parameters.Power.Type == type && stack[0].Parameters.Power.State == state);
+}
 void ExNotifyCallback(PVOID o, PVOID a, PVOID b) {
     assert(!locked && fpc_wake_monitor_allowed(&ex) && o == ex.wake_cb_obj && (ULONG_PTR)a == 1);
     notices++;
+    if (scenario == 13) check_contact();
 }
-static void display(ULONG v) { fpc_disp_callback(NULL, &v, sizeof(v), &ex); }
 static void transition(void) {
     switch (scenario) {
     case 1:
@@ -183,6 +231,9 @@ NTSTATUS KeWaitForSingleObject(PVOID o, ULONG r, UCHAR m, BOOLEAN a, PLARGE_INTE
         if (phase == 4) ex.wake_stopping = TRUE;
     } else if (scenario == 12) {
         assert(!ex.in_s0ix && phase <= 3 && ms == (1000 << (phase - 1)));
+    } else if (scenario == 13) {
+        assert(phase <= 3 && !notices);
+        if (phase == 2) ++arm_serial; /* Require two samples from the same arm. */
     } else if (scenario) {
         if (phase > 2) {
             ex.wake_stopping = TRUE;
@@ -206,9 +257,11 @@ NTSTATUS KeWaitForSingleObject(PVOID o, ULONG r, UCHAR m, BOOLEAN a, PLARGE_INTE
     return STATUS_TIMEOUT;
 }
 BOOLEAN qtee_fpc_wake_armed(void) { return armed; }
+ULONG qtee_fpc_arm_serial(void) { return arm_serial; }
 void qtee_fpc_set_suspended(BOOLEAN b) {}
-BOOLEAN qtee_fpc_prepare_wake(FPC_DEV_EXT *e) {
+BOOLEAN qtee_fpc_prepare_wake(FPC_DEV_EXT *e, ULONG *delay_ms) {
     assert(!locked && !e->in_s0ix && fpc_mmio_allowed(e) && !fpc_capture_busy(e));
+    *delay_ms = 0;
     armed = ++prepares > failures;
     return armed;
 }
@@ -223,14 +276,19 @@ void qtee_fpc_log(const char *msg) {
     puts(msg);
 }
 void qtee_fpc_notify_resume(void) { resume++; }
+void qtee_fpc_notify_display_resume(void) { display_resume++; }
 void qtee_fpc_wake_waiters(void) {}
 void qtee_fpc_set_s0ix(BOOLEAN b) {}
 void qtee_fpc_set_display_off(BOOLEAN b) {}
 NTSTATUS PoCallDriver(PDEVICE_OBJECT d, PIRP i) {
     assert(!locked);
+    ++forwards;
+    assert(!ex.wake_capture && forwards == power_starts);
+    if (scenario == 13) assert(ex.forwarding_power);
+    forwarded = i;
     return STATUS_PENDING;
 }
-void PoStartNextPowerIrp(PIRP i) {}
+void PoStartNextPowerIrp(PIRP i) { assert(!locked && !ex.wake_capture); ++power_starts; }
 NTSTATUS IofCallDriver(PDEVICE_OBJECT d, PIRP i) {
     assert(!locked);
     return 0;
@@ -259,6 +317,9 @@ void qtee_fpc_log_kv(const char *s, int64_t a, uint64_t b) {}
 static void setup(void) {
     tick = phase = reads = notices = signals = joined = exited = closed = resume = 0;
     prepares = failures = log_count = arm_logs = 0;
+    display_resume = power_starts = forwards = 0;
+    arm_serial = 1;
+    forwarded = NULL;
     armed = TRUE;
     ex = (FPC_DEV_EXT){.disp_reg = &object,
                        .started = 1,
@@ -268,6 +329,17 @@ static void setup(void) {
                        .wake_cb_obj = (void *)&dev};
 }
 int main(void) {
+    WS_WINBIO_CAPTURE_PARAMETERS p = { .PayloadSize = sizeof(p), .Purpose = WINBIO_PURPOSE_VERIFY };
+    assert(fpc_wake_request(&p, sizeof(p)));
+    p.Purpose = WINBIO_PURPOSE_IDENTIFY;
+    assert(fpc_wake_request(&p, sizeof(p)));
+    assert(!fpc_wake_request(NULL, 0) && !fpc_wake_request(&p, sizeof(p) - 1));
+    p.PayloadSize = sizeof(p) + 1;
+    assert(!fpc_wake_request(&p, sizeof(p)));
+    p.PayloadSize = sizeof(p);
+    p.Purpose |= WINBIO_PURPOSE_ENROLL;
+    assert(!fpc_wake_request(&p, sizeof(p)));
+    puts("PASS only complete verification and identification requests can use a wake touch");
     setup();
     fpc_wake_monitor_thread(&ex);
     assert(exited && notices == 2 && ex.wake_stats.notified == 2 && reads == 42);
@@ -287,6 +359,14 @@ int main(void) {
     fpc_wake_monitor_thread(&ex);
     assert(!notices && ex.wake_stats.stale == 1);
     puts("PASS coalesced display transitions invalidate debounce");
+    scenario = 13;
+    interrupt_stage = 0;
+    for (contact_case = 0; contact_case <= 7; ++contact_case) {
+        setup();
+        fpc_wake_monitor_thread(&ex);
+        assert(exited && notices == 1);
+    }
+    puts("PASS one-shot contact, expiry, re-arm, enrollment, lift, display cycle and deferred D3/sleep");
     setup();
     scenario = 9;
     ex.in_s0ix = FALSE;
