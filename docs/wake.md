@@ -26,13 +26,17 @@ After the display turns on, a WBF verification or identification request can mak
 | `off` | Console display entered OFF. Dim counts as on. This signal alone cannot establish physical S0ix residency. |
 | `armed`, `arm_fail` | OFF entries with a successful finger-down setup still recorded, and failed idle preparation attempts. Check TA load, ldob9, sensor init and down_setup errors. Software cannot verify rail retention during standby. |
 | `blocked`, `d3`, `sleep` | Monitor unavailable at OFF, device away from D0, or system away from working state. The latter two count conditions at OFF and transitions while off. MMIO stays gated until successful power-up. |
-| `stale`, `held` | IRQ already high at OFF, or subsequent high samples suppressed until a low. Try a timeout with no button contact. |
+| `stale`, `held` | IRQ already high at OFF, or subsequent high samples suppressed until release. Test both a power-button press and a display timeout. |
+| `rearm`, `cleared` | Successful refresh commands for a pre-existing high, and intervals with a stable low after refresh. A command alone does not confirm release. |
+| `rearm_skip`, `rearm_fail` | Busy or interrupted attempts, and sensor errors. A failed transfer leaves recovery to the next active window. |
 | `polls`, `high`, `bounce` | GPIO 40 samples, high samples, and highs that went low before confirmation. With polling but no highs, compare a long hold against a tap. Confirm rail and IRQ timing with a hardware trace if both fail. |
 | `cooldown`, `notified` | Confirmations suppressed within three seconds, and calls to ExNotifyCallback. There is no delivery acknowledgement. |
 
 ## Limits and ordering
 
-PnP START attempts QTEE initialization independently of WBF. Sensor init ends in deep sleep. While awake, the worker issues FINGER_DOWN_SETUP under the QTEE lock when capture does not own the sensor. Idle failures get interruptible retries at 1, 2 and 4 seconds. A parked capture leaves an existing arm intact. A cold start with the display already off, or OFF during reset, finger-lost calibration or image acquisition, can leave that interval unarmed. Recovery waits for an awake D0/S0 window. No new firmware load, reset or setup is attempted by the standby monitor.
+PnP START attempts QTEE initialization independently of WBF. Sensor init ends in deep sleep. While awake, the worker issues FINGER_DOWN_SETUP under the QTEE lock when capture does not own the sensor. Idle failures get interruptible retries at 1, 2 and 4 seconds. A parked capture leaves an existing arm intact. A cold start with the display already off, or OFF during reset, finger-lost calibration or image acquisition, can leave that interval unarmed. Recovery waits for an awake D0/S0 window.
+
+If IRQ is already high at OFF and stays high, an armed sensor can miss every subsequent touch. The worker may repeat FINGER_DOWN_SETUP in the existing session at 400 and 1200 ms, with a cutoff at 2 seconds. It requires uninterrupted D0/S0, the same display interval and detector, and an available QTEE lock. Enrollment, power transitions and pending recovery block the request. The monitor never loads firmware, resets the sensor or captures an image. After a successful refresh, two low samples are required before a newly debounced high can wake the display. Check that holding the power button contact through screen-off does not wake the tablet again.
 
 The root device has no interrupt resource or autonomous platform wake route here. This driver samples GPIO while Windows schedules the worker. The nominal 50 ms poll and 10 ms confirmation can miss pulses shorter than 60 ms depending on phase, and scheduling can extend that window. A latched high is sampled at 100 ms. Verify standby power on the tablet. The monitor leaves the shared TLMM interrupt configuration untouched.
 
