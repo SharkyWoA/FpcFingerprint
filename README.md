@@ -10,7 +10,8 @@ Windows 11 ARM64 WBDI fingerprint driver (`WinShengFpc.sys`) and WBF Engine Adap
 ## Features
 
 - Native Windows Hello fingerprint enrollment and unlock via QTEE TA (`fpcsheng.elf` required from device firmware)
-- S0ix display-off capture parking and atomic template database persistence
+- [Screen-off wake with ShengKeys](docs/wake.md) and Windows Hello verification in one continuous touch
+- Capture pauses while the display is off. Template database updates are atomic.
 
 Built as part of [SharkyWoA-sheng](https://github.com/SharkyWoA/SharkyWoA-sheng).
 

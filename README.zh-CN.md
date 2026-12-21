@@ -10,7 +10,8 @@
 ## 主要功能
 
 - 经 QTEE TA 实现原生 Windows Hello 指纹录入与解锁（需从设备固件提取 `fpcsheng.elf`）
-- 息屏 S0ix 暂停轮询与原子化模板库持久化
+- 配合 ShengKeys [息屏唤醒](docs/wake.md)，手指保持接触时可一次完成唤醒和 Windows Hello 验证
+- 息屏时暂停指纹采集，继续监测唤醒信号。指纹模板库采用原子更新。
 
 作为子模块集成于 [SharkyWoA-sheng](https://github.com/SharkyWoA/SharkyWoA-sheng)。
 

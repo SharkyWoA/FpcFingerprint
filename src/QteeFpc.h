@@ -13,6 +13,10 @@
 /* Keep TLMM accesses inside the device power/PnP lock. */
 typedef struct _FPC_DEV_EXT FPC_DEV_EXT;
 BOOLEAN fpc_capture_busy(FPC_DEV_EXT *ext);
+ULONG   fpc_wake_contact_remaining_ms(FPC_DEV_EXT *ext);
+BOOLEAN fpc_begin_wake_capture(FPC_DEV_EXT *ext, ULONG *epoch);
+BOOLEAN fpc_wake_capture_current(FPC_DEV_EXT *ext, ULONG epoch, BOOLEAN require_contact);
+BOOLEAN fpc_end_wake_capture(FPC_DEV_EXT *ext, ULONG epoch);
 BOOLEAN fpc_read_irq(FPC_DEV_EXT *ext);
 BOOLEAN fpc_set_reset(FPC_DEV_EXT *ext, BOOLEAN configure, BOOLEAN high);
 void    qtee_fpc_init_wake_event(void);
@@ -23,8 +27,11 @@ void    qtee_fpc_log_kv(const char *prefix, int64_t val, uint64_t aux);
 
 /* Initialize QTEE session (SMCInvoke, SHMBridge, RPMB listener, fpcsheng TA, keymaster64). */
 BOOLEAN qtee_fpc_ensure_ready(FPC_DEV_EXT *ext);
-BOOLEAN qtee_fpc_prepare_wake(FPC_DEV_EXT *ext);
+#define FPC_WAKE_CONTACT_MS 1500U
+BOOLEAN qtee_fpc_prepare_wake(FPC_DEV_EXT *ext, ULONG *delay_ms);
 BOOLEAN qtee_fpc_wake_armed(void);
+ULONG   qtee_fpc_arm_serial(void);
+void    qtee_fpc_notify_display_resume(void);
 void    qtee_fpc_set_suspended(BOOLEAN suspended);
 void    qtee_fpc_notify_resume(void);
 void    qtee_fpc_set_display_off(BOOLEAN disp_off);
@@ -40,7 +47,7 @@ int32_t qtee_fpc_sensor_init(FPC_DEV_EXT *ext);
 int32_t qtee_fpc_sensor_deep_sleep(void);
 int32_t qtee_fpc_capture_finger(FPC_DEV_EXT *ext, volatile LONG *cancel_flag,
                                 volatile const BOOLEAN *irp_cancel,
-                                BOOLEAN wait_finger_lost_first,
+                                BOOLEAN allow_wake_capture,
                                 BOOLEAN strict_lift,
                                 uint32_t timeout_ms, uint32_t *capture_detail);
 
